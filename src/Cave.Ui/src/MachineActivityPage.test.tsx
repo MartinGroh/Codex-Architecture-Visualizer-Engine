@@ -190,6 +190,7 @@ describe('MachineActivityPage', () => {
     expect(screen.getByRole('list', { name: 'Main agent observed work timeline' })).toBeTruthy()
     fireEvent.click(screen.getByRole('button', { name: 'Timeline' }))
     expect(window.localStorage.getItem('cave.machine-activity.view')).toBe('timeline')
+    expect(window.location.search).toBe('?view=timeline')
     view.unmount()
     render(<MachineActivityPage />)
     expect(screen.getByRole('button', { name: 'Timeline' }).getAttribute('aria-pressed')).toBe('true')
@@ -198,6 +199,7 @@ describe('MachineActivityPage', () => {
     render(<MachineActivityPage />)
 
     expect(screen.getByRole('heading', { name: 'Agent flow' })).toBeTruthy()
+    expect(screen.getByRole('button', { name: 'Graph' }).getAttribute('aria-pressed')).toBe('true')
     expect(screen.getByText('No agents are working right now.')).toBeTruthy()
     expect(screen.getByRole('link', { name: 'Open project overview' }).getAttribute('href')).toBe('/')
     expect(screen.getByRole('link', { name: 'Open CAVE workspace overview' }).getAttribute('href')).toBe('/')
@@ -206,6 +208,7 @@ describe('MachineActivityPage', () => {
   })
 
   it('retains work observed during the visit until its completed-project check is clicked', async () => {
+    window.history.replaceState(null, '', '/activity?view=timeline')
     overviewState = { ...overviewState, workspaces: [activeWorkspace] }
     const view = render(<MachineActivityPage />)
 
@@ -235,6 +238,7 @@ describe('MachineActivityPage', () => {
   })
 
   it('renders concise labels for every visible timeline milestone', async () => {
+    window.history.replaceState(null, '', '/activity?view=timeline')
     overviewState = { ...overviewState, workspaces: [activeWorkspace] }
     render(<MachineActivityPage />)
 
@@ -255,6 +259,7 @@ describe('MachineActivityPage', () => {
   })
 
   it('keeps project slots stable and persists the selected project layout', async () => {
+    window.history.replaceState(null, '', '/activity?view=timeline')
     const firstWorkspace = { ...activeWorkspace, workspaceId: 'workspace-b', name: 'Beta' }
     const secondWorkspace = { ...activeWorkspace, workspaceId: 'workspace-a', name: 'Alpha' }
     overviewState = { ...overviewState, workspaces: [firstWorkspace, secondWorkspace] }
@@ -275,6 +280,7 @@ describe('MachineActivityPage', () => {
   })
 
   it('shows the shared prompt and a retained public completion summary', async () => {
+    window.history.replaceState(null, '', '/activity?view=timeline')
     overviewState = { ...overviewState, workspaces: [activeWorkspace] }
     const view = render(<MachineActivityPage />)
     const sharedActiveUpdate = structuredClone(activeUpdate)
@@ -317,5 +323,22 @@ describe('MachineActivityPage', () => {
 
     expect(await screen.findByText('Completed summary')).toBeTruthy()
     expect(screen.getAllByText('The stable layout and readable timeline are now verified.').length).toBeGreaterThan(0)
+  })
+
+  it('opens a shared Graph URL over a saved Timeline preference and retains its workspace when changing view', () => {
+    window.localStorage.setItem('cave.machine-activity.view', 'timeline')
+    window.history.replaceState(null, '', '/activity?view=graph&workspace=workspace-1')
+    render(<MachineActivityPage />)
+    expect(screen.getByRole('button', { name: 'Graph' }).getAttribute('aria-pressed')).toBe('true')
+    fireEvent.click(screen.getByRole('button', { name: 'Compact' }))
+    expect(new URLSearchParams(window.location.search).get('workspace')).toBe('workspace-1')
+    expect(new URLSearchParams(window.location.search).get('view')).toBe('compact')
+  })
+
+  it('honors existing Flow 2 bookmarks', () => {
+    window.localStorage.setItem('cave.machine-activity.view', 'timeline')
+    window.history.replaceState(null, '', '/activity/flow2?workspace=workspace-1')
+    render(<MachineActivityPage />)
+    expect(screen.getByRole('button', { name: 'Graph' }).getAttribute('aria-pressed')).toBe('true')
   })
 })

@@ -16,7 +16,6 @@ import {
   List,
   RefreshCw,
   Route,
-  Target,
 } from 'lucide-react'
 import { AgentAvatar } from './AgentAvatar'
 import { AgentModelLabel } from './AgentModel'
@@ -62,7 +61,7 @@ export function MachineActivityPage() {
   const [feedErrors, setFeedErrors] = useState<Record<string, string>>({})
   const [dismissedAgents, setDismissedAgents] = useState<string[]>([])
   const [layout, setLayout] = useState<MachineActivityLayout>(readMachineActivityLayout)
-  const [view, setView] = useState<MachineActivityView>(() => window.location.pathname === '/activity/flow2' ? 'graph' : requestedAgentId ? 'compact' : readMachineActivityView())
+  const [view, setView] = useState(readMachineActivityView)
   const [wallSelection, setWallSelection] = useState<WallSelection | null>(null)
   const [nowMs, setNowMs] = useState(Date.now)
 
@@ -171,6 +170,10 @@ export function MachineActivityPage() {
 
   const selectView = (nextView: MachineActivityView) => {
     setView(nextView)
+    const url = new URL(window.location.href)
+    url.pathname = '/activity'
+    url.searchParams.set('view', nextView)
+    window.history.replaceState(null, '', url)
     try { window.localStorage.setItem(machineActivityViewKey, nextView) } catch { /* Optional preference. */ }
   }
 
@@ -205,20 +208,23 @@ export function MachineActivityPage() {
             <h1>Agent flow</h1>
             <div className="machine-activity-heading__actions">
               <label className="machine-activity-project-select">
-                <select aria-label="Project" value={requestedWorkspaceId ?? ''} onChange={(event) => { window.location.href = event.target.value
-                  ? `${view === 'graph' ? '/activity/flow2' : '/activity'}?workspace=${encodeURIComponent(event.target.value)}` : view === 'graph' ? '/activity/flow2' : '/activity' }}>
+                <select aria-label="Project" value={requestedWorkspaceId ?? ''} onChange={(event) => {
+                  const params = new URLSearchParams({ view })
+                  if (event.target.value) params.set('workspace', event.target.value)
+                  window.location.href = '/activity?' + params.toString()
+                }}>
                   <option value="">All active projects</option>
                   {workspaces.filter((workspace) => workspace.isAvailable).map((workspace) =>
                     <option key={workspace.workspaceId} value={workspace.workspaceId}>{workspace.name}</option>)}
                 </select>
               </label>
               <div className="machine-activity-layout-toggle" role="group" aria-label="Agent flow view">
-                <button type="button" aria-pressed={view === 'graph'} className={view === 'graph' ? 'is-active' : ''} onClick={() => selectView('graph')}><Route size={14} /> Flow 2</button>
+                <button type="button" aria-pressed={view === 'graph'} className={view === 'graph' ? 'is-active' : ''} onClick={() => selectView('graph')}><Route size={14} /> Graph</button>
                 <button type="button" aria-pressed={view === 'wall'} className={view === 'wall' ? 'is-active' : ''} onClick={() => switchToWall(null)}><LayoutGrid size={14} /> Wall</button>
                 <button type="button" aria-pressed={view === 'timeline'} className={view === 'timeline' ? 'is-active' : ''} onClick={() => selectView('timeline')}><Route size={14} /> Timeline</button>
                 <button type="button" aria-pressed={view === 'compact'} className={view === 'compact' ? 'is-active' : ''} onClick={() => selectView('compact')}><List size={14} /> Compact</button>
               </div>
-              {(view === 'timeline' || view === 'compact') && <div className="machine-activity-layout-toggle" role="group" aria-label="Project layout">
+              {displayWorkspaces.length > 1 && (view === 'timeline' || view === 'compact') && <div className="machine-activity-layout-toggle" role="group" aria-label="Project layout">
                 <button
                   type="button"
                   className={layout === 'grid' ? 'is-active' : ''}
@@ -238,7 +244,7 @@ export function MachineActivityPage() {
                   <List size={14} /> List
                 </button>
               </div>}
-              <button type="button" onClick={() => void refresh()} disabled={isLoading}>
+              <button type="button" aria-label="Refresh" title="Refresh" onClick={() => void refresh()} disabled={isLoading}>
                 <RefreshCw size={15} className={isLoading ? 'is-spinning' : ''} /> Refresh
               </button>
             </div>
@@ -246,9 +252,9 @@ export function MachineActivityPage() {
 
           <div className="machine-activity-overview__status">
             <section className="machine-activity-summary" aria-label="Active agent summary">
-              <span><Bot size={14} /><b>{activeAgentCount}</b><small>active agents</small></span>
-              <span><Activity size={14} /><b>{activeWorkspaces.length}</b><small>active projects</small></span>
-              <span><Route size={14} /><b>{activeSubagentCount}</b><small>subagents</small></span>
+              <span><Bot size={14} /><b>{activeAgentCount}</b><small>{activeAgentCount === 1 ? 'active agent' : 'active agents'}</small></span>
+              <span><Activity size={14} /><b>{activeWorkspaces.length}</b><small>{activeWorkspaces.length === 1 ? 'project' : 'projects'}</small></span>
+              {activeSubagentCount > 0 && <span><Route size={14} /><b>{activeSubagentCount}</b><small>{activeSubagentCount === 1 ? 'subagent' : 'subagents'}</small></span>}
             </section>
             <a className="machine-activity-back" href="/activity/light">Agent Flow Light</a>
           </div>
@@ -297,7 +303,7 @@ export function MachineActivityPage() {
             <a href="/">Open project overview</a>
           </div>
         ) : (
-          <div className={`machine-activity-projects machine-activity-projects--${view === 'graph' ? 'list' : layout}`}>
+          <div className={`machine-activity-projects machine-activity-projects--${view === 'graph' ? 'graphs' : layout}`}>
             {displayWorkspaces.map((workspace) => {
               const timeline = timelines.find((item) => item.workspace.workspaceId === workspace.workspaceId)
               const isActive = workspace.activeAgentCount > 0
@@ -384,7 +390,7 @@ function ActivityProjectFlow({
 }) {
   const lanes = timeline.lanes.filter((lane) =>
     lane.active || !dismissedAgents.includes(`${timeline.workspace.workspaceId}:${lane.agent.agentId}:${lane.agent.updatedAtUtc}`))
-  const headline = timeline.goal?.goal?.objective ?? timeline.prompt?.text ?? 'Observed task'
+  const headline = timeline.goal?.goal?.objective ?? timeline.prompt?.text
   return (
     <section className={`machine-project-flow ${view === 'graph' && lanes.length > 0 ? 'machine-project-flow--graph' : ''} ${active ? '' : 'is-complete'}`}>
       <header>
@@ -396,7 +402,7 @@ function ActivityProjectFlow({
       </header>
 
       {view !== 'graph' && <details className="machine-project-work">
-        <summary>Current work <span>{getLongTextExcerpt(headline, 'plain')}</span></summary>
+        <summary>Current work {headline && <span>{getLongTextExcerpt(headline, 'plain')}</span>}</summary>
         <MainGoal goal={timeline.goal} sharingEnabled={timeline.sharingEnabled} />
         <div className="machine-prompt-root">
           <span><GitCommitHorizontal size={17} /></span>
@@ -466,7 +472,7 @@ function AgentTimelineLane({
   const [selectedMilestone, setSelectedMilestone] = useState<string | null>(null)
   const evidenceId = useId()
   const evidence = milestones.find((milestone) => milestone.id === selectedMilestone)
-  const focusLabel = active ? agentFocusLabel(agent) : 'Last focus / action'
+  const focusLabel = agentFocusLabel(agent)
   const focus = agent.summary ?? agent.lastObservedActivity
   return (
     <article className={`machine-agent-lane phase-${phase.toLowerCase()} ${active ? '' : 'is-complete'} ${agent.isSubagent ? 'is-subagent' : 'is-main-agent'}`}>
@@ -477,16 +483,21 @@ function AgentTimelineLane({
           <small>{active ? phase : 'Done'} · {formatDuration(lane.durationMs)}</small>
           <AgentModelLabel configuration={agent.configuration} />
         </span>
+      </div>
+      {active ? (
         <div className="machine-agent-lane__action">
           <small>{focusLabel}</small>
           {focus ? <LongText text={focus} title={focusLabel.toLowerCase()} compact /> : <p>No work detail was observed.</p>}
         </div>
-      </div>
-
-      <div className="machine-agent-lane__classification">
-        <span><Target size={12} /> {agent.hasDeclaredScope ? 'Scope declared' : 'Observed task'}</span>
-      </div>
-      {agent.statisticsTaskId && !agent.isSubagent && <AgentStatisticsPanel title="Task statistics" workspaceId={workspaceId} taskId={agent.statisticsTaskId} />}
+      ) : (
+        <section className="machine-agent-lane__action machine-completion-summary" aria-label={`${agentDisplayName(agent)} completion summary`}>
+          <div className="machine-completion-summary__body">
+            <strong>Completed summary</strong>
+            <AgentCompletionSummary lane={lane} />
+          </div>
+          <button type="button" className="machine-project-flow__dismiss" onClick={onDismiss} aria-label={`Dismiss ${agentDisplayName(agent)}`}><Check size={14} /> Done</button>
+        </section>
+      )}
 
       <div className="machine-agent-track" aria-label={`${agent.agentId} observed work timeline`}>
         <div className="machine-agent-track__line">
@@ -516,7 +527,7 @@ function AgentTimelineLane({
             </button>
           ))}
         </div>
-        <time>{formatClock(active ? new Date(nowMs).toISOString() : agent.updatedAtUtc)}</time>
+        <time>{formatClock(active ? new Date(nowMs).toISOString() : lane.completionSummary?.occurredAtUtc ?? agent.updatedAtUtc)}</time>
       </div>
 
       <div id={evidenceId} className="machine-agent-evidence" hidden={!evidence}>
@@ -530,17 +541,7 @@ function AgentTimelineLane({
         </>}
       </div>
 
-      {!active && (
-        <section className="machine-completion-summary" aria-label={`${agent.agentId} completion summary`}>
-          <Check size={17} />
-          <div className="machine-completion-summary__body">
-            <strong>Completed summary</strong>
-            <AgentCompletionSummary lane={lane} />
-          </div>
-          <time>{formatClock(lane.completionSummary?.occurredAtUtc ?? agent.updatedAtUtc)}</time>
-          <button type="button" className="machine-project-flow__dismiss" onClick={onDismiss} aria-label={`Dismiss ${agentDisplayName(agent)}`}><Check size={14} /> Done</button>
-        </section>
-      )}
+      {agent.statisticsTaskId && !agent.isSubagent && <AgentStatisticsPanel title="Task statistics" workspaceId={workspaceId} taskId={agent.statisticsTaskId} />}
     </article>
   )
 }
@@ -593,9 +594,18 @@ function formatClock(value: string): string {
 }
 
 function readMachineActivityView(): MachineActivityView {
+  const params = new URLSearchParams(window.location.search)
+  const requested = params.get('view')
+  if (isMachineActivityView(requested)) return requested
+  if (window.location.pathname === '/activity/flow2') return 'graph'
+  if (params.has('agent')) return 'compact'
   try {
     const saved = window.localStorage.getItem(machineActivityViewKey)
-    if (saved === 'compact' || saved === 'timeline' || saved === 'wall' || saved === 'graph') return saved
+    if (isMachineActivityView(saved)) return saved
   } catch { /* Optional preference. */ }
-  return window.matchMedia?.('(max-width: 760px)').matches ? 'compact' : 'timeline'
+  return window.matchMedia?.('(max-width: 760px)').matches ? 'compact' : 'graph'
+}
+
+function isMachineActivityView(value: string | null): value is MachineActivityView {
+  return value === 'compact' || value === 'timeline' || value === 'wall' || value === 'graph'
 }

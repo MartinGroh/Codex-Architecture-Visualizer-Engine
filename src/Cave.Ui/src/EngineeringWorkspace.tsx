@@ -678,7 +678,8 @@ export function EngineeringWorkspace({
                   edges={flowEdges}
                   nodeTypes={semanticNodeTypes}
                   fitView
-                  fitViewOptions={{ padding: 0.2, maxZoom: 1 }}
+                  fitViewOptions={{ padding: '8.33%', maxZoom: 1 }}
+                  elevateEdgesOnSelect={false}
                   minZoom={0.18}
                   maxZoom={1.65}
                   nodesDraggable={!busy}

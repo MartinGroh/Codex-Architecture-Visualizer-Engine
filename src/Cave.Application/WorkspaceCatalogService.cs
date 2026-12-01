@@ -61,6 +61,15 @@ public sealed class WorkspaceCatalogService(
                 && IsProjectWorkspace(item));
     }
 
+    /// <summary>Lists initialized and available registrations without constructing dashboard activity summaries.</summary>
+    /// <param name="cancellationToken">Signals that the catalog read should stop.</param>
+    /// <returns>The registered workspaces with an initialized local index.</returns>
+    public async Task<IReadOnlyList<WorkspaceCatalogEntry>> ReadAvailableProjectsAsync(CancellationToken cancellationToken)
+    {
+        var catalog = await catalogStore.ReadAsync(cancellationToken).ConfigureAwait(false);
+        return catalog.Entries.Where(HasWorkspaceIndex).ToArray();
+    }
+
     private static bool IsProjectWorkspace(WorkspaceCatalogEntry entry)
     {
         if (!Directory.Exists(entry.WorkspaceRoot))
@@ -69,8 +78,11 @@ public sealed class WorkspaceCatalogService(
             return true;
         }
 
-        return File.Exists(Path.Combine(entry.WorkspaceRoot, ".codegraph", "codegraph.db"));
+        return HasWorkspaceIndex(entry);
     }
+
+    private static bool HasWorkspaceIndex(WorkspaceCatalogEntry entry) =>
+        File.Exists(Path.Combine(entry.WorkspaceRoot, ".codegraph", "codegraph.db"));
 
     private async Task<WorkspaceOverview> CreateOverviewAsync(
         WorkspaceCatalogEntry entry,

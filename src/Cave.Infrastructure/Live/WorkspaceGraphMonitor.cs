@@ -11,7 +11,8 @@ namespace Cave.Infrastructure.Live;
 public sealed class WorkspaceGraphMonitor : IAsyncDisposable
 {
     private const string FullReconciliationMarker = "\0full-reconciliation";
-    private static readonly TimeSpan LiveOverlayReconciliationInterval = TimeSpan.FromSeconds(2);
+    private static readonly TimeSpan ActiveOverlayInterval = TimeSpan.FromSeconds(2);
+    private static readonly TimeSpan IdleOverlayInterval = TimeSpan.FromSeconds(15);
     private static readonly HashSet<string> RelevantExtensions = new(StringComparer.OrdinalIgnoreCase)
     {
         ".cs", ".csproj", ".sln", ".slnx", ".ts", ".tsx", ".js", ".jsx", ".json",
@@ -36,6 +37,7 @@ public sealed class WorkspaceGraphMonitor : IAsyncDisposable
     private TaskCompletionSource<long> _nextVersion = NewVersionSignal();
     private Task? _worker;
     private LiveArchitectureSnapshot? _current;
+    private long _lastOverlayRead;
 
     /// <summary>
     /// Initializes a monitor for an absolute workspace root.
@@ -121,7 +123,7 @@ public sealed class WorkspaceGraphMonitor : IAsyncDisposable
     public async Task<LiveArchitectureSnapshot> GetCurrentAsync(CancellationToken cancellationToken)
     {
         await StartAsync(cancellationToken).ConfigureAwait(false);
-        await RefreshLiveOverlaysIfChangedAsync(cancellationToken).ConfigureAwait(false);
+        await RefreshLiveOverlaysIfChangedAsync(onlyWhenDue: false, cancellationToken).ConfigureAwait(false);
         lock (_stateGate)
         {
             return _current!;
@@ -140,44 +142,49 @@ public sealed class WorkspaceGraphMonitor : IAsyncDisposable
         TimeSpan timeout,
         CancellationToken cancellationToken)
     {
-        var current = await GetCurrentAsync(cancellationToken).ConfigureAwait(false);
-        if (current.Version > afterVersion)
-        {
-            return current;
-        }
-
+        await StartAsync(cancellationToken).ConfigureAwait(false);
         var elapsed = Stopwatch.StartNew();
-        while (elapsed.Elapsed < timeout)
+        while (true)
         {
             Task versionSignal;
+            TimeSpan remaining;
+            TimeSpan untilReconciliation;
             lock (_stateGate)
             {
-                if (_current!.Version > afterVersion)
+                remaining = timeout - elapsed.Elapsed;
+                if (_current!.Version > afterVersion || remaining <= TimeSpan.Zero)
                 {
                     return _current;
                 }
 
                 versionSignal = _nextVersion.Task;
+                untilReconciliation = TimeUntilOverlayReconciliation();
             }
 
-            var remaining = timeout - elapsed.Elapsed;
-            var reconciliationDelay = remaining < LiveOverlayReconciliationInterval
-                ? remaining
-                : LiveOverlayReconciliationInterval;
+            if (untilReconciliation <= TimeSpan.Zero)
+            {
+                await RefreshLiveOverlaysIfChangedAsync(onlyWhenDue: true, cancellationToken).ConfigureAwait(false);
+                continue;
+            }
+
             try
             {
-                await versionSignal.WaitAsync(reconciliationDelay, cancellationToken).ConfigureAwait(false);
+                await versionSignal.WaitAsync(remaining < untilReconciliation ? remaining : untilReconciliation, cancellationToken)
+                    .ConfigureAwait(false);
             }
             catch (TimeoutException)
             {
-                await RefreshLiveOverlaysIfChangedAsync(cancellationToken).ConfigureAwait(false);
+                // Recheck the shared deadline. Another client or a filesystem refresh may already have read the overlays.
             }
         }
+    }
 
-        lock (_stateGate)
-        {
-            return _current!;
-        }
+    private TimeSpan TimeUntilOverlayReconciliation()
+    {
+        var snapshot = _current!.Snapshot;
+        var active = snapshot.Activity.Agents.Any(agent => agent.State == AgentWorkState.Active)
+            || snapshot.Conversation.Control.State is ConversationControlState.Queued or ConversationControlState.Running;
+        return (active ? ActiveOverlayInterval : IdleOverlayInterval) - _timeProvider.GetElapsedTime(_lastOverlayRead);
     }
 
     /// <inheritdoc />
@@ -332,7 +339,7 @@ public sealed class WorkspaceGraphMonitor : IAsyncDisposable
         }
     }
 
-    private async Task RefreshLiveOverlaysIfChangedAsync(CancellationToken cancellationToken)
+    private async Task RefreshLiveOverlaysIfChangedAsync(bool onlyWhenDue, CancellationToken cancellationToken)
     {
         await _refreshGate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
@@ -340,6 +347,10 @@ public sealed class WorkspaceGraphMonitor : IAsyncDisposable
             LiveArchitectureSnapshot current;
             lock (_stateGate)
             {
+                if (onlyWhenDue && TimeUntilOverlayReconciliation() > TimeSpan.Zero)
+                {
+                    return;
+                }
                 current = _current!;
             }
 
@@ -351,13 +362,13 @@ public sealed class WorkspaceGraphMonitor : IAsyncDisposable
             var conversationChanged = !ConversationEquals(
                 current.Snapshot.Conversation,
                 snapshot.Conversation);
-            if (!activityChanged && !conversationChanged)
-            {
-                return;
-            }
-
             lock (_stateGate)
             {
+                _lastOverlayRead = _timeProvider.GetTimestamp();
+                if (!activityChanged && !conversationChanged)
+                {
+                    return;
+                }
                 // CONSTRAINT: A concurrent filesystem refresh owns the newer semantic snapshot.
                 // Never overwrite it with live overlays projected against the older graph.
                 if (_current!.Version != current.Version)
@@ -440,6 +451,7 @@ public sealed class WorkspaceGraphMonitor : IAsyncDisposable
     {
         lock (_stateGate)
         {
+            _lastOverlayRead = _timeProvider.GetTimestamp();
             PublishCore(snapshot, changedPaths, activityChanged, conversationChanged, refreshError);
         }
     }

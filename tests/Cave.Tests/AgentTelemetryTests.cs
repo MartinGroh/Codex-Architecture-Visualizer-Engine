@@ -220,6 +220,49 @@ public sealed class AgentTelemetryTests
         finally { if (Directory.Exists(root)) Directory.Delete(root, recursive: true); }
     }
 
+    /// <summary>Unchanged telemetry records are reused while peer writes, corruption and deletion remain visible.</summary>
+    [Fact]
+    public async Task ReadReusesRecordsAcrossPassesAndPicksUpExternalChanges()
+    {
+        var root = Path.Combine(Path.GetTempPath(), "cave-telemetry-tests-" + Guid.NewGuid().ToString("N"));
+        var clock = new ReadCacheClock();
+        try
+        {
+            using var writer = new FileAgentTelemetryStore(root, clock);
+            using var reader = new FileAgentTelemetryStore(root, clock);
+            await writer.ObserveAsync([Observation("main", Now)], CancellationToken.None);
+            var first = Assert.Single((await reader.ReadAsync(CancellationToken.None)).Records);
+            clock.Now += TimeSpan.FromSeconds(4);
+            Assert.Same(first, Assert.Single((await reader.ReadAsync(CancellationToken.None)).Records));
+
+            await writer.ObserveAsync([Observation("main", Now.AddSeconds(10), total: 1000)], CancellationToken.None);
+            clock.Now += TimeSpan.FromSeconds(4);
+            var changed = Assert.Single((await reader.ReadAsync(CancellationToken.None)).Records);
+            Assert.Equal(1000, Assert.Single(changed.Usage!).TotalTokens);
+            var path = Path.Combine(root, AgentDisplayNames.PublicId("main") + ".json");
+            await File.WriteAllTextAsync(path, "{");
+            clock.Now += TimeSpan.FromSeconds(4);
+            var corrupt = await reader.ReadAsync(CancellationToken.None);
+            Assert.Empty(corrupt.Records);
+            Assert.NotNull(corrupt.Error);
+            File.Delete(path);
+            clock.Now += TimeSpan.FromSeconds(4);
+            var removed = await reader.ReadAsync(CancellationToken.None);
+            Assert.Empty(removed.Records);
+            Assert.Null(removed.Error);
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
+    private sealed class ReadCacheClock : TimeProvider
+    {
+        internal DateTimeOffset Now { get; set; } = AgentTelemetryTests.Now;
+        public override DateTimeOffset GetUtcNow() => Now;
+    }
+
     private static AgentStatisticsSnapshot Project(params AgentTelemetryRecord[] records) =>
         AgentStatistics.Project(new(records, null), null, null, new Dictionary<string, string>(), Now.AddSeconds(15));
 

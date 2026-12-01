@@ -122,6 +122,7 @@ beforeEach(() => {
     refresh: vi.fn(),
   }
   feedUpdate = null
+  vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: true, json: async () => ({ status: 'Trusted' }) }))
   vi.mocked(useWorkspaceOverview).mockImplementation(() => overviewState)
   vi.mocked(connectArchitectureFeed).mockImplementation(async (onUpdate) => {
     feedUpdate = onUpdate
@@ -200,11 +201,25 @@ describe('MachineActivityPage', () => {
 
     expect(screen.getByRole('heading', { name: 'Agent flow' })).toBeTruthy()
     expect(screen.getByRole('button', { name: 'Graph' }).getAttribute('aria-pressed')).toBe('true')
-    expect(screen.getByText('No agents are working right now.')).toBeTruthy()
+    expect(await screen.findByText(/CAVE hooks are trusted/)).toBeTruthy()
     expect(screen.getByRole('link', { name: 'Open project overview' }).getAttribute('href')).toBe('/')
     expect(screen.getByRole('link', { name: 'Open CAVE workspace overview' }).getAttribute('href')).toBe('/')
     expect(await screen.findByText('70% left')).toBeTruthy()
     expect(screen.queryByText(/per-agent token usage/i)).toBeNull()
+  })
+
+  it('explains hook trust and checks again only when asked', async () => {
+    const schedule = vi.spyOn(window, 'setInterval')
+    vi.mocked(fetch).mockResolvedValueOnce(new Response(JSON.stringify({ status: 'ReviewRequired' })))
+    const page = render(<MachineActivityPage />)
+    expect(await screen.findByText('CAVE hooks need your review')).toBeTruthy()
+    expect(screen.getByText(/open \/hooks in the Codex CLI/i)).toBeTruthy()
+    page.rerender(<MachineActivityPage />)
+    expect(fetch).toHaveBeenCalledTimes(1)
+    fireEvent.click(screen.getByRole('button', { name: 'Check hooks' }))
+    expect(await screen.findByText(/CAVE hooks are trusted/)).toBeTruthy()
+    expect(fetch).toHaveBeenCalledTimes(2)
+    expect(schedule.mock.calls.some(([, interval]) => interval === 1_000)).toBe(false)
   })
 
   it('retains work observed during the visit until its completed-project check is clicked', async () => {
@@ -233,7 +248,7 @@ describe('MachineActivityPage', () => {
     expect(screen.getByText(/Done ·/i)).toBeTruthy()
     fireEvent.click(clear)
 
-    expect(await screen.findByText('No agents are working right now.')).toBeTruthy()
+    expect(await screen.findByText('No live activity yet')).toBeTruthy()
     expect(view.container.querySelector('.machine-project-flow')).toBeNull()
   })
 

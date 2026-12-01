@@ -782,7 +782,12 @@
   .machine-agent-lane { grid-template-columns: clamp(150px, 13cqw, 220px) clamp(230px, 21cqw, 420px) minmax(0, 1fr); }
   .machine-agent-track { grid-column: 3; }
 }
-.machine-activity-empty > a { margin-top: 4px; padding: 8px 10px; color: var(--violet); font-size: 10px; font-weight: 650; text-decoration: none; border: 1px solid color-mix(in srgb, var(--violet) 28%, var(--line)); border-radius: 8px; background: var(--violet-soft); }
+.machine-activity-capture-status { display: grid; gap: 4px; justify-items: center; }
+.machine-activity-capture-status > span:not(.loading-orbit) { font-size: 13px; }
+.machine-activity-capture-actions { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; }
+.machine-activity-capture-actions > :is(a, button) { padding: 8px 12px; color: var(--text-soft); font-size: 12px; font-weight: 650; text-decoration: none; border: 1px solid var(--line-strong); border-radius: 8px; background: var(--surface); }
+.machine-activity-capture-actions > :is(a:hover, button:not(:disabled):hover) { border-color: var(--violet); }
+.machine-activity-capture-actions > button:disabled { opacity: .6; cursor: default; }
 
 @media (min-width: 1800px) {
   .dashboard-content { width: min(2400px, calc(100% - clamp(72px, 5vw, 160px))); }

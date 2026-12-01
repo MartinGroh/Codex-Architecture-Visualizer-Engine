@@ -85,7 +85,7 @@ public sealed class CodexConversationBridge : IConversationControl, IDisposable
             workspaceRoot,
             binding.SessionId,
             normalizedText,
-            cancellationToken).ConfigureAwait(false);
+            cancellationToken, allowBehindRunning: explicitChat).ConfigureAwait(false);
         if (envelope.Record.State == ConversationDeliveryState.Completed)
         {
             return ToDelivery(envelope.Record);
@@ -99,6 +99,60 @@ public sealed class CodexConversationBridge : IConversationControl, IDisposable
         }
         Wake();
         return ToDelivery(envelope.Record);
+    }
+
+    /// <inheritdoc />
+    public async Task SteerChatAsync(string workspaceRoot, string sessionId, string? text,
+        string? messageId, CancellationToken cancellationToken)
+    {
+        var sharing = await _conversationStore.ReadSharingAsync(workspaceRoot, cancellationToken).ConfigureAwait(false);
+        if (!sharing.Enabled)
+            throw new CodexTaskConflictException("Enable conversation sharing before steering this chat.");
+        var turnId = _turnRunner.GetOwnedTurnId(workspaceRoot, sessionId)
+            ?? throw new CodexTaskConflictException("CAVE can steer its own active turns. For a Codex Desktop turn, steer in Codex or queue the reply here.");
+
+        if (messageId is null)
+        {
+            ArgumentException.ThrowIfNullOrWhiteSpace(text);
+            var input = text.Trim();
+            if (input.Length > MaxMessageLength)
+                throw new ArgumentException($"Conversation messages cannot exceed {MaxMessageLength:N0} characters.", nameof(text));
+            await _turnRunner.SteerAsync(workspaceRoot, sessionId, turnId, Guid.NewGuid().ToString("N"), input, cancellationToken)
+                .ConfigureAwait(false);
+            return;
+        }
+
+        var queued = await ConversationControlJournal.FindQueuedAsync(workspaceRoot, sessionId, messageId, cancellationToken)
+            .ConfigureAwait(false);
+        var claim = queued is null ? null : await _journal.TryClaimAsync(queued, _instanceId, cancellationToken, steerTurnId: turnId)
+            .ConfigureAwait(false);
+        if (claim is null)
+            throw new CodexTaskConflictException("That message is no longer queued for this chat.");
+
+        // Once claimed, finish the native request and record its outcome even if the browser disconnects.
+        try
+        {
+            await _turnRunner.SteerAsync(workspaceRoot, sessionId, turnId, messageId, claim.Record.Text, CancellationToken.None)
+                .ConfigureAwait(false);
+        }
+        catch (CodexTaskConflictException)
+        {
+            var unclaimed = claim with { Record = claim.Record with { TurnId = null } };
+            await _journal.UpdateAsync(unclaimed, ConversationDeliveryState.Queued, null, null, null, CancellationToken.None)
+                .ConfigureAwait(false);
+            Wake();
+            throw;
+        }
+        catch (Exception exception) when (exception is IOException or TimeoutException or InvalidOperationException or OperationCanceledException)
+        {
+            const string error = "CAVE could not confirm whether Codex accepted the steer. Check the chat before submitting it again.";
+            await _journal.UpdateAsync(claim, ConversationDeliveryState.Failed, turnId, error, null, CancellationToken.None)
+                .ConfigureAwait(false);
+            throw new InvalidOperationException(error, exception);
+        }
+
+        await _journal.UpdateAsync(claim, ConversationDeliveryState.Completed, turnId, null, null, CancellationToken.None)
+            .ConfigureAwait(false);
     }
 
     /// <inheritdoc />

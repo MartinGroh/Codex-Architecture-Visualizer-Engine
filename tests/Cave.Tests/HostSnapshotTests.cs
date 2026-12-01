@@ -545,6 +545,9 @@ public sealed class HostSnapshotTests(WebApplicationFactory<Program> factory)
 
     private sealed class StubConversationControl : IConversationControl
     {
+        public Task SteerChatAsync(string root, string sessionId, string? text, string? messageId, CancellationToken token) =>
+            throw new NotSupportedException();
+
         public Task<ConversationDelivery> QueueChatAsync(string root, string sessionId, string text, CancellationToken token) =>
             QueueAsync(root, sessionId, text, token);
 

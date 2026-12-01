@@ -63,12 +63,13 @@ internal sealed class ConversationControlJournal(TimeProvider timeProvider)
         string workspaceRoot,
         string sessionId,
         string text,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool allowBehindRunning = false)
     {
         var canonicalRoot = CanonicalizeRoot(workspaceRoot);
         await using var queueLock = await AcquireQueueLockAsync(canonicalRoot, cancellationToken)
             .ConfigureAwait(false);
-        var existing = await FindOpenCoreAsync(canonicalRoot, sessionId, cancellationToken)
+        var existing = await FindOpenCoreAsync(canonicalRoot, sessionId, cancellationToken, allowBehindRunning)
             .ConfigureAwait(false);
         if (existing is not null)
         {
@@ -80,6 +81,12 @@ internal sealed class ConversationControlJournal(TimeProvider timeProvider)
             throw new InvalidOperationException(
                 "Another browser message is already waiting for this Codex task. "
                 + "Wait for it to be delivered before sending another message.");
+        }
+
+        if (allowBehindRunning && await FindOpenCoreAsync(canonicalRoot, sessionId, cancellationToken)
+                .ConfigureAwait(false) is { } running && StringComparer.Ordinal.Equals(running.Record.Text, text))
+        {
+            return running;
         }
 
         var recentDuplicate = await FindRecentCompletedCoreAsync(
@@ -128,7 +135,9 @@ internal sealed class ConversationControlJournal(TimeProvider timeProvider)
     private static async Task<DeliveryEnvelope?> FindOpenCoreAsync(
         string canonicalRoot,
         string sessionId,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool queuedOnly = false,
+        string? messageId = null)
     {
         var directory = GetOutboxDirectory(canonicalRoot);
         if (!Directory.Exists(directory))
@@ -143,7 +152,8 @@ internal sealed class ConversationControlJournal(TimeProvider timeProvider)
             var record = await ReadRecordAsync<DeliveryRecord>(path, cancellationToken).ConfigureAwait(false);
             if (record is { SchemaVersion: 1 }
                 && record.SessionId.Equals(sessionId, StringComparison.Ordinal)
-                && record.State is ConversationDeliveryState.Queued or ConversationDeliveryState.Running)
+                && (messageId is null || StringComparer.Ordinal.Equals(messageId, record.MessageId))
+                && (record.State == ConversationDeliveryState.Queued || !queuedOnly && record.State == ConversationDeliveryState.Running))
             {
                 return new DeliveryEnvelope(path, record);
             }
@@ -151,6 +161,10 @@ internal sealed class ConversationControlJournal(TimeProvider timeProvider)
 
         return null;
     }
+
+    internal static Task<DeliveryEnvelope?> FindQueuedAsync(
+        string workspaceRoot, string sessionId, string messageId, CancellationToken cancellationToken) =>
+        FindOpenCoreAsync(CanonicalizeRoot(workspaceRoot), sessionId, cancellationToken, queuedOnly: true, messageId);
 
     private static async Task<DeliveryEnvelope?> FindRecentCompletedCoreAsync(
         string canonicalRoot,
@@ -245,7 +259,8 @@ internal sealed class ConversationControlJournal(TimeProvider timeProvider)
     internal async Task<DeliveryEnvelope?> TryClaimAsync(
         DeliveryEnvelope envelope,
         string bridgeInstanceId,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        string? steerTurnId = null)
     {
         var workspaceRoot = ResolveWorkspaceRoot(envelope.Path);
         await using var queueLock = await AcquireQueueLockAsync(workspaceRoot, cancellationToken)
@@ -259,6 +274,7 @@ internal sealed class ConversationControlJournal(TimeProvider timeProvider)
 
         var claimed = current with
         {
+            TurnId = steerTurnId ?? current.TurnId,
             State = ConversationDeliveryState.Running,
             UpdatedAtUtc = timeProvider.GetUtcNow(),
             Error = null,

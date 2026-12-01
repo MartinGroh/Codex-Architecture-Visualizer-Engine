@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Text;
 using System.Text.Json;
@@ -15,6 +16,7 @@ public sealed class CodexAppServerTurnRunner : ICodexTurnRunner
     private readonly IConversationStore _conversationStore;
     private readonly TimeProvider _timeProvider;
     private readonly string? _codexCommand;
+    private readonly ConcurrentDictionary<(string Workspace, string Session), ActiveTurn> _activeTurns = new();
 
     /// <summary>Initializes the App Server turn runner.</summary>
     public CodexAppServerTurnRunner(
@@ -167,13 +169,21 @@ public sealed class CodexAppServerTurnRunner : ICodexTurnRunner
                     _timeProvider.GetUtcNow()),
                 cancellationToken).ConfigureAwait(false);
 
-            return await ReadUntilTurnCompletedAsync(
-                process,
-                workspaceRoot,
-                sessionId,
-                turnId,
-                streams,
-                cancellationToken).ConfigureAwait(false);
+            var key = TurnKey(workspaceRoot, sessionId);
+            var owned = new ActiveTurn(turnId, process);
+            if (!_activeTurns.TryAdd(key, owned))
+                throw new InvalidOperationException("CAVE already owns an active turn for this chat.");
+            try
+            {
+                return await ReadUntilTurnCompletedAsync(
+                    process, workspaceRoot, sessionId, turnId, streams, owned, cancellationToken).ConfigureAwait(false);
+            }
+            finally
+            {
+                owned.Closed = true;
+                _activeTurns.TryRemove(key, out _);
+                Volatile.Read(ref owned.Pending)?.Reply.TrySetCanceled(CancellationToken.None);
+            }
         }
         finally
         {
@@ -191,6 +201,94 @@ public sealed class CodexAppServerTurnRunner : ICodexTurnRunner
             {
             }
         }
+    }
+
+    /// <inheritdoc />
+    public string? GetOwnedTurnId(string workspaceRoot, string sessionId) =>
+        _activeTurns.GetValueOrDefault(TurnKey(workspaceRoot, sessionId)) is { Closed: false } turn ? turn.Id : null;
+
+    /// <inheritdoc />
+    public async Task SteerAsync(string workspaceRoot, string sessionId, string expectedTurnId, string messageId,
+        string text, CancellationToken cancellationToken)
+    {
+        if (_activeTurns.GetValueOrDefault(TurnKey(workspaceRoot, sessionId)) is not { Closed: false } turn
+            || !StringComparer.Ordinal.Equals(turn.Id, expectedTurnId))
+            throw new CodexTaskConflictException("The selected turn has already ended or changed.");
+        var call = new SteerCall(Interlocked.Increment(ref turn.NextId));
+        if (Interlocked.CompareExchange(ref turn.Pending, call, null) is not null)
+            throw new CodexTaskConflictException("CAVE is already steering this turn. Wait for it to respond.");
+
+        try
+        {
+            using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            deadline.CancelAfter(TimeSpan.FromSeconds(8));
+            await turn.WriteGate.WaitAsync(deadline.Token).ConfigureAwait(false);
+            try
+            {
+                if (turn.Closed)
+                    throw new CodexTaskConflictException("The selected turn has already ended.");
+                await CodexAppServerProcess.WriteAsync(turn.Process, new
+                {
+                    method = "turn/steer",
+                    id = call.Id,
+                    @params = new { threadId = sessionId, expectedTurnId, input = new[] { new { type = "text", text } } },
+                }, deadline.Token).ConfigureAwait(false);
+            }
+            finally
+            {
+                turn.WriteGate.Release();
+            }
+
+            var reply = await call.Reply.Task.WaitAsync(deadline.Token).ConfigureAwait(false);
+            if (reply.TryGetProperty("error", out _))
+                throw new CodexTaskConflictException("Codex rejected steering this turn. The turn may have finished.");
+            if (!reply.TryGetProperty("result", out var result)
+                || !result.TryGetProperty("turnId", out var confirmed)
+                || !StringComparer.Ordinal.Equals(confirmed.GetString(), expectedTurnId))
+                throw new IOException("Codex did not confirm steering the selected turn.");
+
+            try
+            {
+                await _conversationStore.UpsertAsync(workspaceRoot,
+                    new ConversationMessage($"appserver:user:{messageId}", sessionId, expectedTurnId, null, "Browser",
+                        false, ConversationRole.User, ConversationMessageKind.Prompt, text, false, false, _timeProvider.GetUtcNow()),
+                    deadline.Token).ConfigureAwait(false);
+            }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or OperationCanceledException)
+            {
+                // Codex already accepted the steer. A local history write must not make it replayable.
+                Debug.WriteLine("CAVE could not mirror an accepted steer in the conversation journal.");
+            }
+        }
+        catch (OperationCanceledException exception) when (!cancellationToken.IsCancellationRequested)
+        {
+            throw new TimeoutException("CAVE could not confirm whether Codex accepted the steer. Check the chat before submitting it again.", exception);
+        }
+        finally
+        {
+            Interlocked.CompareExchange(ref turn.Pending, null, call);
+        }
+    }
+
+    private static (string Workspace, string Session) TurnKey(string workspaceRoot, string sessionId)
+    {
+        var path = Path.TrimEndingDirectorySeparator(Path.GetFullPath(workspaceRoot));
+        return (OperatingSystem.IsWindows() ? path.ToUpperInvariant() : path, sessionId);
+    }
+
+    private sealed class ActiveTurn(string id, Process process)
+    {
+        internal string Id { get; } = id;
+        internal Process Process { get; } = process;
+        internal SemaphoreSlim WriteGate { get; } = new(1, 1);
+        internal volatile bool Closed;
+        internal int NextId = 4;
+        internal SteerCall? Pending;
+    }
+
+    private sealed record SteerCall(int Id)
+    {
+        internal TaskCompletionSource<JsonElement> Reply { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
     }
 
     /// <inheritdoc />
@@ -563,12 +661,19 @@ public sealed class CodexAppServerTurnRunner : ICodexTurnRunner
         string sessionId,
         string turnId,
         Dictionary<string, StreamedAgentMessage> streams,
+        ActiveTurn owned,
         CancellationToken cancellationToken)
     {
         while (true)
         {
             using var document = await ReadMessageAsync(process, cancellationToken).ConfigureAwait(false);
             var root = document.RootElement;
+            if (!root.TryGetProperty("method", out _) && Volatile.Read(ref owned.Pending) is { } call
+                && HasResponseId(root, call.Id))
+            {
+                call.Reply.TrySetResult(root.Clone());
+                continue;
+            }
             if (root.TryGetProperty("method", out var methodValue)
                 && methodValue.GetString() == "turn/completed"
                 && root.TryGetProperty("params", out var parameters)
@@ -594,13 +699,17 @@ public sealed class CodexAppServerTurnRunner : ICodexTurnRunner
                 return turnId;
             }
 
-            await HandleMessageAsync(
-                process,
-                document,
-                workspaceRoot,
-                sessionId,
-                streams,
-                cancellationToken).ConfigureAwait(false);
+            var answersServerRequest = root.TryGetProperty("method", out _) && root.TryGetProperty("id", out _);
+            if (answersServerRequest) await owned.WriteGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+            try
+            {
+                await HandleMessageAsync(process, document, workspaceRoot, sessionId, streams, cancellationToken)
+                    .ConfigureAwait(false);
+            }
+            finally
+            {
+                if (answersServerRequest) owned.WriteGate.Release();
+            }
         }
     }
 

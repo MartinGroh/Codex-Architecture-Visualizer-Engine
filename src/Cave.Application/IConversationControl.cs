@@ -27,6 +27,9 @@ public interface IConversationControl
     /// <summary>Queues a message to a chat whose exact task identity was resolved from observed evidence.</summary>
     Task<ConversationDelivery> QueueChatAsync(string workspaceRoot, string sessionId, string text, CancellationToken cancellationToken);
 
+    /// <summary>Steers the current owned turn with a fresh draft or a queued delivery.</summary>
+    Task SteerChatAsync(string workspaceRoot, string sessionId, string? text, string? messageId, CancellationToken cancellationToken);
+
     /// <summary>
     /// Durably queues a browser message after verifying the expected task identity.
     /// </summary>
@@ -61,6 +64,13 @@ public interface IConversationControl
 /// </summary>
 public interface ICodexTurnRunner
 {
+    /// <summary>Gets the active turn this runner owns for the exact workspace and session.</summary>
+    string? GetOwnedTurnId(string workspaceRoot, string sessionId);
+
+    /// <summary>Sends additional user input to the expected active turn on its owning connection.</summary>
+    Task SteerAsync(string workspaceRoot, string sessionId, string expectedTurnId, string messageId,
+        string text, CancellationToken cancellationToken);
+
     /// <summary>
     /// Resumes the exact task, starts one turn, and streams public assistant messages.
     /// </summary>

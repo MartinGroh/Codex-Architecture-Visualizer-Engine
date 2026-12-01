@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using Cave.Application;
 using Cave.Domain;
 using Cave.Infrastructure.Codex;
@@ -10,6 +11,42 @@ namespace Cave.Tests;
 /// </summary>
 public sealed class CodexAppServerTurnRunnerTests
 {
+    /// <summary>Steering uses the same native connection and keeps the original active turn.</summary>
+    [Fact]
+    public async Task SteerUsesTheOwningConnectionAndExpectedTurn()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        var root = CreateRoot();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(12));
+        try
+        {
+            var command = await CreateFakeAppServerAsync(root, "session-exact", waitForSteer: true);
+            var store = new RecordingConversationStore();
+            var runner = new CodexAppServerTurnRunner(store, TimeProvider.System, command);
+            var running = runner.RunAsync(root, "session-exact", "original", "Continue",
+                (_, _) => Task.CompletedTask, timeout.Token);
+            try
+            {
+                while (runner.GetOwnedTurnId(root, "session-exact") is null && !running.IsCompleted)
+                    await Task.Delay(20, timeout.Token);
+                Assert.Equal("turn-browser", runner.GetOwnedTurnId(root, "session-exact"));
+                await Assert.ThrowsAsync<CodexTaskConflictException>(() =>
+                    runner.SteerAsync(root, "session-exact", "different-turn", "invalid", "Do not send", timeout.Token));
+                await runner.SteerAsync(root, "session-exact", "turn-browser", "steered", "Focus on tests.", timeout.Token);
+                Assert.Equal("turn-browser", await running);
+                Assert.Null(runner.GetOwnedTurnId(root, "session-exact"));
+                Assert.Contains(store.Messages, item => item.EventId == "appserver:user:steered"
+                    && item.Text == "Focus on tests." && item.TurnId == "turn-browser");
+            }
+            finally
+            {
+                await timeout.CancelAsync();
+                if (!running.IsCompleted) try { await running; } catch (OperationCanceledException) { }
+            }
+        }
+        finally { Directory.Delete(root, recursive: true); }
+    }
+
     /// <summary>Verifies valid fail-closed replies to server callbacks for both shared and isolated turns.</summary>
     [Theory]
     [InlineData(false)]
@@ -220,7 +257,8 @@ public sealed class CodexAppServerTurnRunnerTests
         string root,
         string resolvedSessionId,
         bool activeWriterOnResume = false,
-        bool serverRequests = false)
+        bool serverRequests = false,
+        bool waitForSteer = false)
     {
         var pythonPath = Path.Combine(root, "fake_app_server.py");
         var commandPath = Path.Combine(root, "fake_codex.cmd");
@@ -231,6 +269,7 @@ public sealed class CodexAppServerTurnRunnerTests
             resolved_session_id = __RESOLVED_SESSION_ID__
             active_writer_on_resume = __ACTIVE_WRITER_ON_RESUME__
             server_requests = __SERVER_REQUESTS__
+            wait_for_steer = __WAIT_FOR_STEER__
             experimental_api = False
 
             def send(value):
@@ -296,6 +335,12 @@ public sealed class CodexAppServerTurnRunnerTests
                             else:
                                 assert "error" not in response and response["result"] == expected, "Invalid callback response: " + repr(response)
                     send({"id": request_id, "result": {"turn": {"id": turn_id, "status": "inProgress"}}})
+                    if wait_for_steer:
+                        steer = json.loads(sys.stdin.readline())
+                        assert steer["method"] == "turn/steer"
+                        assert steer["params"] == {"threadId": session_id, "expectedTurnId": turn_id,
+                            "input": [{"type": "text", "text": "Focus on tests."}]}
+                        send({"id": steer["id"], "result": {"turnId": turn_id}})
                     send({"method": "item/started", "params": {
                         "threadId": session_id,
                         "turnId": turn_id,
@@ -338,6 +383,9 @@ public sealed class CodexAppServerTurnRunnerTests
                     StringComparison.Ordinal).Replace(
                         "__SERVER_REQUESTS__",
                         serverRequests ? "True" : "False",
+                        StringComparison.Ordinal).Replace(
+                        "__WAIT_FOR_STEER__",
+                        waitForSteer ? "True" : "False",
                         StringComparison.Ordinal);
         await File.WriteAllTextAsync(pythonPath, python);
         await File.WriteAllTextAsync(
@@ -353,7 +401,7 @@ public sealed class CodexAppServerTurnRunnerTests
 
     private sealed class RecordingConversationStore : IConversationStore
     {
-        public List<ConversationMessage> Messages { get; } = [];
+        public ConcurrentQueue<ConversationMessage> Messages { get; } = new();
 
         public Task<ConversationOverlay> ReadAsync(
             string workspaceRoot,
@@ -370,7 +418,7 @@ public sealed class CodexAppServerTurnRunnerTests
             ConversationMessage message,
             CancellationToken cancellationToken)
         {
-            Messages.Add(message);
+            Messages.Enqueue(message);
             return Task.CompletedTask;
         }
     }

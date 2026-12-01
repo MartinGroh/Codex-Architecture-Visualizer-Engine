@@ -176,6 +176,7 @@ describe('MachineActivityPage', () => {
     })
     vi.mocked(fetch).mockImplementation(async (input, init) => {
       const url = new URL(String(input), 'http://localhost')
+      if (url.pathname.endsWith('/steer')) return new Response(null, { status: 204 })
       if (init?.method === 'POST') {
         return Response.json({ messageId: 'reply-id', state: 'Queued' }, { status: 202 })
       }
@@ -198,12 +199,20 @@ describe('MachineActivityPage', () => {
     const layout = await screen.findByRole('textbox', { name: 'Reply to Tidy the layout' }) as HTMLTextAreaElement
     fireEvent.change(api, { target: { value: 'Keep the endpoint typed.' } })
     fireEvent.change(layout, { target: { value: 'Increase the chart width.' } })
-    fireEvent.click(screen.getByRole('button', { name: 'Send reply to Tidy the layout' }))
+    fireEvent.keyDown(layout, { key: 'Enter' })
     expect(await screen.findByText('Reply queued for this chat.')).toBeTruthy()
     expect(fetch).toHaveBeenCalledWith('/api/agent-chat/messages?workspace=workspace-1&task=' + second,
       expect.objectContaining({ method: 'POST', body: JSON.stringify({ text: 'Increase the chart width.' }) }))
     expect(api.value).toBe('Keep the endpoint typed.')
     expect(layout.value).toBe('')
+    fireEvent.keyDown(api, { key: 'Enter', ctrlKey: true })
+    await screen.findByText('Steered the current turn.')
+    expect(fetch).toHaveBeenCalledWith('/api/agent-chat/steer?workspace=workspace-1&task=' + first,
+      expect.objectContaining({ method: 'POST', body: JSON.stringify({ text: 'Keep the endpoint typed.' }) }))
+    fireEvent.click(screen.getByRole('button', { name: 'Steer now' }))
+    await waitFor(() => expect(screen.getAllByText('Steered the current turn.')).toHaveLength(2))
+    expect(fetch).toHaveBeenCalledWith('/api/agent-chat/steer?workspace=workspace-1&task=' + second,
+      expect.objectContaining({ method: 'POST', body: JSON.stringify({ messageId: 'reply-id' }) }))
   })
 
   it('opens a finished agent from the light feed as an ordered list', async () => {

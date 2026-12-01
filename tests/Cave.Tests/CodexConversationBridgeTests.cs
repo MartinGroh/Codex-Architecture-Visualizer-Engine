@@ -9,6 +9,31 @@ namespace Cave.Tests;
 /// </summary>
 public sealed class CodexConversationBridgeTests : IDisposable
 {
+    /// <summary>A queued steer is claimed once, and a definitive rejection restores queue eligibility.</summary>
+    [Fact]
+    public async Task QueuedReplyCanBePromotedAndIsRestoredAfterRejection()
+    {
+        var conversations = new FileConversationStore();
+        await conversations.SetSharingAsync(_workspaceRoot, true, CancellationToken.None);
+        var task = new CodexTaskBinding("exact-chat", "active-turn", true, DateTimeOffset.UtcNow);
+        var runner = new StubTurnRunner { OwnedTurnId = "active-turn", RejectSteer = true };
+        using var bridge = CreateBridge(conversations, new StubTaskLocator(task), runner);
+        var queued = await bridge.QueueChatAsync(_workspaceRoot, task.SessionId, "Change focus", CancellationToken.None);
+        await Assert.ThrowsAsync<CodexTaskConflictException>(() =>
+            bridge.SteerChatAsync(_workspaceRoot, task.SessionId, null, queued.MessageId, CancellationToken.None));
+        var restored = Assert.Single((await conversations.ReadAsync(_workspaceRoot, CancellationToken.None)).Control.Deliveries);
+        Assert.Equal(ConversationDeliveryState.Queued, restored.State);
+        Assert.Null(restored.TurnId);
+        runner.RejectSteer = false;
+        await bridge.SteerChatAsync(_workspaceRoot, task.SessionId, null, queued.MessageId, CancellationToken.None);
+        Assert.Equal("Change focus", runner.SteeredText);
+        var completed = Assert.Single((await conversations.ReadAsync(_workspaceRoot, CancellationToken.None)).Control.Deliveries);
+        Assert.Equal(ConversationDeliveryState.Completed, completed.State);
+        Assert.Equal("active-turn", completed.TurnId);
+        await Assert.ThrowsAsync<CodexTaskConflictException>(() =>
+            bridge.SteerChatAsync(_workspaceRoot, task.SessionId, null, queued.MessageId, CancellationToken.None));
+    }
+
     /// <summary>Two chats in one workspace keep independent queue identities and delivery readiness.</summary>
     [Fact]
     public async Task QueuesRepliesForExactChatsInTheSameWorkspace()
@@ -687,6 +712,18 @@ public sealed class CodexConversationBridgeTests : IDisposable
 
     private sealed class StubTurnRunner : ICodexTurnRunner
     {
+        public string? OwnedTurnId { get; init; }
+        public string? SteeredText { get; private set; }
+        public bool RejectSteer { get; set; }
+
+        public string? GetOwnedTurnId(string workspaceRoot, string sessionId) => OwnedTurnId;
+        public Task SteerAsync(string root, string session, string turn, string id, string text, CancellationToken token)
+        {
+            if (RejectSteer) throw new CodexTaskConflictException("The expected turn ended.");
+            SteeredText = text;
+            return Task.CompletedTask;
+        }
+
         public TaskCompletionSource Started { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public TaskCompletionSource? CompletionGate { get; init; }
         public string? SessionId { get; private set; }
@@ -722,6 +759,10 @@ public sealed class CodexConversationBridgeTests : IDisposable
 
     private sealed class BlockingTurnRunner : ICodexTurnRunner
     {
+        public string? GetOwnedTurnId(string workspaceRoot, string sessionId) => null;
+        public Task SteerAsync(string root, string session, string turn, string id, string text, CancellationToken token) =>
+            throw new NotSupportedException();
+
         public TaskCompletionSource Started { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
         public async Task<string> RunAsync(
@@ -748,6 +789,10 @@ public sealed class CodexConversationBridgeTests : IDisposable
 
     private sealed class BusyThenSucceedTurnRunner(Action writerBusy) : ICodexTurnRunner
     {
+        public string? GetOwnedTurnId(string workspaceRoot, string sessionId) => null;
+        public Task SteerAsync(string root, string session, string turn, string id, string text, CancellationToken token) =>
+            throw new NotSupportedException();
+
         public TaskCompletionSource WriterBusy { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public TaskCompletionSource AllowSuccess { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public TaskCompletionSource Completed { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);

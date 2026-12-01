@@ -36,11 +36,20 @@ public sealed class CodexConversationBridge : IConversationControl, IDisposable
     }
 
     /// <inheritdoc />
-    public async Task<ConversationDelivery> QueueAsync(
+    public Task<ConversationDelivery> QueueAsync(
         string workspaceRoot,
         string expectedSessionId,
         string text,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken) =>
+        QueueCoreAsync(workspaceRoot, expectedSessionId, text, explicitChat: false, cancellationToken);
+
+    /// <inheritdoc />
+    public Task<ConversationDelivery> QueueChatAsync(
+        string workspaceRoot, string sessionId, string text, CancellationToken cancellationToken) =>
+        QueueCoreAsync(workspaceRoot, sessionId, text, explicitChat: true, cancellationToken);
+
+    private async Task<ConversationDelivery> QueueCoreAsync(
+        string workspaceRoot, string expectedSessionId, string text, bool explicitChat, CancellationToken cancellationToken)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(workspaceRoot);
         ArgumentException.ThrowIfNullOrWhiteSpace(expectedSessionId);
@@ -53,15 +62,17 @@ public sealed class CodexConversationBridge : IConversationControl, IDisposable
                 nameof(text));
         }
 
-        var conversation = await _conversationStore.ReadAsync(workspaceRoot, cancellationToken)
+        var sharing = await _conversationStore.ReadSharingAsync(workspaceRoot, cancellationToken)
             .ConfigureAwait(false);
-        if (!conversation.SharingEnabled)
+        if (!sharing.Enabled)
         {
             throw new InvalidOperationException(
                 "Enable public conversation sharing before sending a browser message.");
         }
 
-        var binding = await _taskLocator.ResolveAsync(workspaceRoot, cancellationToken).ConfigureAwait(false)
+        var binding = await (explicitChat
+                ? _taskLocator.ResolveExactAsync(workspaceRoot, expectedSessionId.Trim(), cancellationToken)
+                : _taskLocator.ResolveAsync(workspaceRoot, cancellationToken)).ConfigureAwait(false)
             ?? throw new CodexTaskConflictException(
                 "CAVE has not observed an exact Codex task for this workspace yet.");
         if (!binding.SessionId.Equals(expectedSessionId.Trim(), StringComparison.Ordinal))
@@ -80,14 +91,12 @@ public sealed class CodexConversationBridge : IConversationControl, IDisposable
             return ToDelivery(envelope.Record);
         }
 
-        await _journal.WriteStatusAsync(
-            workspaceRoot,
-            binding.SessionId,
-            binding.TurnId,
-            ConversationControlState.Queued,
-            canSend: false,
-            error: null,
-            cancellationToken).ConfigureAwait(false);
+        if (!explicitChat)
+        {
+            await _journal.WriteStatusAsync(
+                workspaceRoot, binding.SessionId, binding.TurnId, ConversationControlState.Queued,
+                canSend: false, error: null, cancellationToken).ConfigureAwait(false);
+        }
         Wake();
         return ToDelivery(envelope.Record);
     }
@@ -226,7 +235,31 @@ public sealed class CodexConversationBridge : IConversationControl, IDisposable
             return binding.IsActive;
         }
 
+        // Another chat can become the latest workspace activity while this envelope waits.
+        // A known target keeps its exact ownership. A missing target is never replaced.
         var envelope = pending[0];
+        var latest = binding;
+        foreach (var candidate in pending)
+        {
+            var exact = StringComparer.Ordinal.Equals(candidate.Record.SessionId, latest.SessionId) ? latest
+                : await _taskLocator.ResolveExactAsync(workspaceRoot, candidate.Record.SessionId, cancellationToken).ConfigureAwait(false);
+            if (exact is null)
+            {
+                await _journal.UpdateAsync(candidate, ConversationDeliveryState.Failed, candidate.Record.TurnId,
+                    "CAVE no longer has an exact task binding for this message.", null, cancellationToken).ConfigureAwait(false);
+                return true;
+            }
+            // An active desktop-owned chat can wait for its own Stop hook while a
+            // different, idle chat in this workspace is ready for App Server delivery.
+            var canProcess = !exact.IsActive || candidate.Record.State == ConversationDeliveryState.Running;
+            if (candidate == pending[0] || canProcess)
+            {
+                envelope = candidate;
+                binding = exact;
+            }
+            if (canProcess) break;
+        }
+
         var suppressedDuplicate = await _journal.TrySuppressRecentDuplicateAsync(envelope, cancellationToken)
             .ConfigureAwait(false);
         if (suppressedDuplicate is not null)
@@ -282,20 +315,6 @@ public sealed class CodexConversationBridge : IConversationControl, IDisposable
                 canSend: false,
                 "Waiting for the desktop-owned Codex turn to finish.",
                 cancellationToken).ConfigureAwait(false);
-            return true;
-        }
-
-        if (!envelope.Record.SessionId.Equals(binding.SessionId, StringComparison.Ordinal))
-        {
-            envelope = await _journal.UpdateAsync(
-                envelope,
-                ConversationDeliveryState.Failed,
-                turnId: null,
-                "The workspace switched to a different Codex task before delivery.",
-                bridgeInstanceId: null,
-                cancellationToken).ConfigureAwait(false);
-            await WriteFailedStatusAsync(workspaceRoot, binding, envelope.Record.Error!, cancellationToken)
-                .ConfigureAwait(false);
             return true;
         }
 

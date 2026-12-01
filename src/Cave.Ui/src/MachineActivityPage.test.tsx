@@ -163,6 +163,49 @@ afterEach(() => {
 })
 
 describe('MachineActivityPage', () => {
+  it('keeps replies and drafts scoped to each active chat in the same project', async () => {
+    window.history.replaceState(null, '', '/activity?view=chats')
+    const first = 'a'.repeat(64)
+    const second = 'b'.repeat(64)
+    overviewState = { ...overviewState, workspaces: [{ ...activeWorkspace, activeAgentCount: 2 }] }
+    const conversation = structuredClone(activeUpdate)
+    conversation.snapshot.conversation.sharingEnabled = true
+    conversation.snapshot.activity.agents[0].publicId = first
+    conversation.snapshot.activity.agents.push({
+      ...conversation.snapshot.activity.agents[0], agentId: 'session:task-2', publicId: second,
+    })
+    vi.mocked(fetch).mockImplementation(async (input, init) => {
+      const url = new URL(String(input), 'http://localhost')
+      if (init?.method === 'POST') {
+        return Response.json({ messageId: 'reply-id', state: 'Queued' }, { status: 202 })
+      }
+      const id = url.searchParams.get('task')
+      const label = id === first ? 'Review the API' : 'Tidy the layout'
+      return Response.json({
+        sharing: 'Shared', periodId: 'period', status: 'Available', sourceMode: 'Live',
+        agents: [{ id, parentId: null, displayName: 'Main agent', status: 'Available',
+          messages: [{
+            id: 'prompt', text: label, kind: 'Prompt', role: 'User',
+            occurredAtUtc: '2026-08-23T10:00:00Z', isTruncated: false, artifacts: [],
+          }] }],
+      })
+    })
+    render(<MachineActivityPage />)
+    expect(screen.getByRole('button', { name: 'Chats' }).getAttribute('aria-pressed')).toBe('true')
+    await waitFor(() => expect(connectArchitectureFeed).toHaveBeenCalledOnce())
+    await act(async () => feedUpdate?.(conversation))
+    const api = await screen.findByRole('textbox', { name: 'Reply to Review the API' }) as HTMLTextAreaElement
+    const layout = await screen.findByRole('textbox', { name: 'Reply to Tidy the layout' }) as HTMLTextAreaElement
+    fireEvent.change(api, { target: { value: 'Keep the endpoint typed.' } })
+    fireEvent.change(layout, { target: { value: 'Increase the chart width.' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Send reply to Tidy the layout' }))
+    expect(await screen.findByText('Reply queued for this chat.')).toBeTruthy()
+    expect(fetch).toHaveBeenCalledWith('/api/agent-chat/messages?workspace=workspace-1&task=' + second,
+      expect.objectContaining({ method: 'POST', body: JSON.stringify({ text: 'Increase the chart width.' }) }))
+    expect(api.value).toBe('Keep the endpoint typed.')
+    expect(layout.value).toBe('')
+  })
+
   it('opens a finished agent from the light feed as an ordered list', async () => {
     window.history.replaceState(null, '', '/activity?workspace=workspace-1&agent=opaque-agent-key')
     overviewState = { ...overviewState, workspaces: [{ ...activeWorkspace, activeAgentCount: 0 }] }

@@ -14,6 +14,9 @@ public interface ICodexTaskLocator
     /// <param name="cancellationToken">Signals that the read should stop.</param>
     /// <returns>The exact task binding, or <see langword="null"/> when none has been observed.</returns>
     Task<CodexTaskBinding?> ResolveAsync(string workspaceRoot, CancellationToken cancellationToken);
+
+    /// <summary>Resolves one observed main task independently of other tasks in the same workspace.</summary>
+    Task<CodexTaskBinding?> ResolveExactAsync(string workspaceRoot, string sessionId, CancellationToken cancellationToken);
 }
 
 /// <summary>
@@ -21,6 +24,9 @@ public interface ICodexTaskLocator
 /// </summary>
 public interface IConversationControl
 {
+    /// <summary>Queues a message to a chat whose exact task identity was resolved from observed evidence.</summary>
+    Task<ConversationDelivery> QueueChatAsync(string workspaceRoot, string sessionId, string text, CancellationToken cancellationToken);
+
     /// <summary>
     /// Durably queues a browser message after verifying the expected task identity.
     /// </summary>

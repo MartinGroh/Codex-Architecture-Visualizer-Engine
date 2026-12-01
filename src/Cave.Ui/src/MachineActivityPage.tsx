@@ -2,6 +2,7 @@ import { AgentCompletionSummary, MainGoal } from './AgentWorkContext'
 import { AgentFlowGraph } from './AgentFlowGraph'
 import { AgentFlowCompact } from './AgentFlowCompact'
 import { AgentWall } from './AgentWall'
+import { ActiveChats } from './ActiveChats'
 import { agentDisplayName, agentFocusLabel } from './agentIdentity'
 import { useEffect, useId, useMemo, useState } from 'react'
 import {
@@ -14,6 +15,7 @@ import {
   Info,
   LayoutGrid,
   List,
+  MessageSquare,
   RefreshCw,
   Route,
 } from 'lucide-react'
@@ -37,7 +39,7 @@ import { useWorkspaceOverview } from './useWorkspaceOverview'
 const clockRefreshMs = 1_000
 const machineActivityLayoutKey = 'cave.machine-activity.layout'
 type MachineActivityLayout = 'grid' | 'list'
-type MachineActivityView = 'timeline' | 'compact' | 'graph' | 'wall'
+type MachineActivityView = 'timeline' | 'compact' | 'graph' | 'wall' | 'chats'
 type WallSelection = { workspaceId: string; taskId: string }
 const machineActivityViewKey = 'cave.machine-activity.view'
 
@@ -215,9 +217,9 @@ export function MachineActivityPage() {
   }
   const wallLanes = selectedWall?.timeline.lanes.filter((lane) =>
     observedTaskRoot(selectedWall.timeline.lanes, lane.agent.agentId)?.agent.publicId === selectedWall.taskId) ?? []
-  const focusedCanvas = view === 'wall' || view === 'graph' && displayWorkspaces.length === 1
+  const focusedCanvas = view === 'chats' || view === 'wall' || view === 'graph' && displayWorkspaces.length === 1
   return (
-    <MachinePageFrame className={`machine-activity-page${focusedCanvas ? ' machine-activity-page--focused' : ''}`}>
+    <MachinePageFrame className={`machine-activity-page${focusedCanvas ? ' machine-activity-page--focused' : ''}${view === 'chats' ? ' machine-activity-page--chats' : ''}`}>
       <section className="dashboard-content machine-activity-content">
         <div className="machine-activity-overview">
           <div className="machine-activity-heading">
@@ -237,6 +239,7 @@ export function MachineActivityPage() {
               <div className="machine-activity-layout-toggle" role="group" aria-label="Agent flow view">
                 <button type="button" aria-pressed={view === 'graph'} className={view === 'graph' ? 'is-active' : ''} onClick={() => selectView('graph')}><Route size={14} /> Graph</button>
                 <button type="button" aria-pressed={view === 'wall'} className={view === 'wall' ? 'is-active' : ''} onClick={() => switchToWall(null)}><LayoutGrid size={14} /> Wall</button>
+                <button type="button" aria-pressed={view === 'chats'} className={view === 'chats' ? 'is-active' : ''} onClick={() => selectView('chats')}><MessageSquare size={14} /> Chats</button>
                 <button type="button" aria-pressed={view === 'timeline'} className={view === 'timeline' ? 'is-active' : ''} onClick={() => selectView('timeline')}><Route size={14} /> Timeline</button>
                 <button type="button" aria-pressed={view === 'compact'} className={view === 'compact' ? 'is-active' : ''} onClick={() => selectView('compact')}><List size={14} /> Compact</button>
               </div>
@@ -289,7 +292,12 @@ export function MachineActivityPage() {
           </div>
         )}
 
-        {view === 'wall' ? <div className="machine-agent-wall">
+        {view === 'chats' ? (
+          sources.length > 0 || activeAgentCount > 0
+            ? <ActiveChats sources={sources.filter(({ workspace }) => requestedWorkspaceId === null || requestedWorkspaceId === workspace.workspaceId)}
+                nowMs={nowMs} />
+            : isLoading ? <p role="status">Finding active Codex chats…</p> : <ActivityCaptureEmpty canCheck={error === null} />
+        ) : view === 'wall' ? <div className="machine-agent-wall">
           {wallChoices.length > 0 && (wallChoices.length > 1 || !selectedWall) && <label className="machine-activity-project-select">
             <span>Task</span>
             <select value={selectedWall?.key ?? ''} onChange={(event) => {
@@ -665,5 +673,5 @@ function readMachineActivityView(): MachineActivityView {
 }
 
 function isMachineActivityView(value: string | null): value is MachineActivityView {
-  return value === 'compact' || value === 'timeline' || value === 'wall' || value === 'graph'
+  return value === 'compact' || value === 'timeline' || value === 'wall' || value === 'graph' || value === 'chats'
 }

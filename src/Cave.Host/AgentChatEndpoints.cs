@@ -37,8 +37,34 @@ internal static class AgentChatEndpoints
             var image = await chats.ReadArtifactAsync(entry, task!, artifact!, cancellationToken);
             return image is not null ? TypedResults.Bytes(image.Bytes, image.ContentType) : TypedResults.NotFound();
         });
+        group.MapPost("/messages", async Task<IResult> (
+            string? workspace, string? task, ReplyRequest request, WorkspaceCatalogService catalog,
+            WorkspaceAgentChatService chats, IConversationControl control, CancellationToken cancellationToken) =>
+        {
+            if (string.IsNullOrWhiteSpace(workspace) || !ValidOpaqueId(task))
+                return TypedResults.Problem(statusCode: 400, title: "A workspace and task identifier are required.");
+            var entry = await catalog.FindAsync(workspace, cancellationToken);
+            if (entry is null || !Directory.Exists(entry.WorkspaceRoot)) return TypedResults.NotFound();
+            try
+            {
+                var receipt = await chats.QueueReplyAsync(entry, task!, request.Text, control, cancellationToken);
+                return receipt is null
+                    ? TypedResults.NotFound()
+                    : Results.Accepted(value: new { receipt.MessageId, receipt.State });
+            }
+            catch (ArgumentException exception)
+            {
+                return TypedResults.Problem(statusCode: 400, title: "The chat message is invalid.", detail: exception.Message);
+            }
+            catch (InvalidOperationException exception)
+            {
+                return TypedResults.Problem(statusCode: 409, title: "The chat cannot accept a message.", detail: exception.Message);
+            }
+        });
         return endpoints;
     }
 
     private static bool ValidOpaqueId(string? value) => value is { Length: 64 } && value.All(Uri.IsHexDigit);
+
+    private sealed record ReplyRequest(string Text);
 }

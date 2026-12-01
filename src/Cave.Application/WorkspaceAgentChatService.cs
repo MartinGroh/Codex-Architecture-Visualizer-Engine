@@ -21,6 +21,15 @@ public sealed class WorkspaceAgentChatService(
     private static readonly TimeSpan RecentActivity = TimeSpan.FromMinutes(10);
     private readonly Dictionary<ScopeKey, TaskRead> _reads = [];
 
+    /// <summary>Queues a reply to an opaque observed chat using the existing exact-session delivery bridge.</summary>
+    public async Task<ConversationDelivery?> QueueReplyAsync(WorkspaceCatalogEntry workspace, string taskId,
+        string text, IConversationControl control, CancellationToken cancellationToken)
+    {
+        var scope = await ResolveAsync(workspace, taskId, cancellationToken).ConfigureAwait(false);
+        return scope is null ? null : await control.QueueChatAsync(
+            workspace.WorkspaceRoot, scope.ThreadId, text, cancellationToken).ConfigureAwait(false);
+    }
+
     /// <summary>Returns a bounded snapshot for the exact observed root, or null for an unknown task.</summary>
     public async Task<AgentChatSnapshot?> ReadAsync(WorkspaceCatalogEntry workspace, string taskId, CancellationToken cancellationToken)
     {

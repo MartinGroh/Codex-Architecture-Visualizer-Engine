@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
-import { Background, Controls, getNodesBounds, getViewportForBounds, Handle, Panel, Position, ReactFlow, useReactFlow, useStore, type NodeProps, type Rect } from '@xyflow/react'
+import { Background, Controls, getNodesBounds, getViewportForBounds, Handle, Panel, Position, ReactFlow, useOptionsStore, useReactFlow, useViewportStore, type NodeProps, type Rect } from '@xyflow/react'
 import { BookOpen, Brain, Check, CircleAlert, Clock3, Cog, GitFork, GitMerge, ListTree, Minus, Network, Pause, Pencil, Plus, ShieldCheck, X } from 'lucide-react'
 import { AgentAvatar } from './AgentAvatar'
 import { AgentInspector, type AgentInspectorTarget } from './AgentInspector'
@@ -18,7 +18,7 @@ import './AgentFlowGraph.css'
 
 const operationIcons = { Thinking: Brain, Reading: BookOpen, Editing: Pencil, Validating: ShieldCheck, Working: Cog, Completed: Check, Idle: Pause, Planned: Clock3 }
 const nodeTypes = { hub: ProjectHub, agent: AgentCard, bubble: WorkBubble }
-const frame = { minZoom: 0.2, maxZoom: 1.25, padding: .08 }
+const frame = { minZoom: 0.2, maxZoom: 1.25, padding: '3.7%' } as const
 const layoutChoices = [
   { id: 'mindmap', label: 'Mind map', icon: GitFork },
   { id: 'tree', label: 'Org tree', icon: Network },
@@ -79,10 +79,10 @@ function WorkBubble(props: NodeProps<AgentFlowNode>) {
 
 interface BranchFocus { agentId: string }
 function CanvasFraming({ bounds, arrangement, focus, nodes }: { bounds: Rect; arrangement: string; focus: BranchFocus | null; nodes: AgentFlowNode[] }) {
-  const width = useStore((state) => state.width)
-  const height = useStore((state) => state.height)
+  const width = useViewportStore((state) => state.width)
+  const height = useViewportStore((state) => state.height)
   const flow = useReactFlow<AgentFlowNode>()
-  const flowElement = useStore((state) => state.domNode)
+  const flowElement = useOptionsStore((state) => state.domNode)
   const lastFrame = useRef<{ width: number; height: number; bounds: Rect; arrangement: string } | null>(null)
   const lastFocus = useRef<BranchFocus | null>(null)
   useLayoutEffect(() => {
@@ -110,7 +110,8 @@ function CanvasFraming({ bounds, arrangement, focus, nodes }: { bounds: Rect; ar
     const branch = nodes.filter((node) => node.id === focus.agentId || node.data.bubble?.parent === focus.agentId)
     if (!branch.length) return
     lastFocus.current = focus
-    void flow.setViewport(getViewportForBounds(getNodesBounds(branch), width, height, frame.minZoom, frame.maxZoom, frame.padding)).then(() => {
+    void flow.setViewport(getViewportForBounds(getNodesBounds(branch), width, height, frame.minZoom, frame.maxZoom, frame.padding)).then((reached) => {
+      if (!reached) return
       const owner = Array.from(flowElement?.querySelectorAll<HTMLElement>('.react-flow__node-agent') ?? [])
         .find((node) => node.dataset.id === focus.agentId)
       owner?.focus({ preventScroll: true })
@@ -272,7 +273,7 @@ export function AgentFlowGraph({ timeline, lanes, focused, onOpenWall }: {
             }
           }}>
           <ReactFlow nodes={nodes} edges={edges} nodeTypes={nodeTypes}
-            nodesDraggable={false} nodesConnectable={false} edgesFocusable={false}
+            nodesDraggable={false} nodesConnectable={false} edgesFocusable={false} elevateEdgesOnSelect={false}
             fitView fitViewOptions={frame} minZoom={frame.minZoom} maxZoom={1.5}
             onNodeClick={(_event, node) => inspect(node.id)}
             onPaneClick={() => inspect(null)} proOptions={{ hideAttribution: false }}>

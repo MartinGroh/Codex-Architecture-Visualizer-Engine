@@ -7,11 +7,7 @@ import {
   Controls,
   MiniMap,
   ReactFlow,
-  applyEdgeChanges,
-  applyNodeChanges,
   getViewportForBounds,
-  type EdgeChange,
-  type NodeChange,
   type ReactFlowInstance,
 } from '@xyflow/react'
 import {
@@ -146,7 +142,7 @@ import './App.css'
 const layoutEngine = new ElkLayoutEngine()
 const nodeTypes = { architecture: ArchitectureNodeCard }
 const edgeTypes = { architectureRoute: ArchitectureRouteEdge }
-const graphFitOptions = { padding: 0.12, maxZoom: 0.78, duration: 240 }
+const graphFitOptions = { padding: '5.36%', maxZoom: 0.78, duration: 240 } as const
 const externalPackageFilterPreferenceKey = 'cave.hide-external-packages'
 const legacyNuGetFilterPreferenceKey = 'cave.hide-nuget-packages'
 const agentActivityPlacementPreferenceKey = 'cave.agent-activity-placement'
@@ -1286,11 +1282,11 @@ function ArchitectureApp({
                 flowInstance.current = instance
                 updateNodeReadability(instance.getZoom())
               }}
-              onNodesChange={(changes: NodeChange<ArchitectureFlowNode>[]) =>
-                setNodes((current) => applyNodeChanges(changes, current))
+              onNodesChange={(changes) =>
+                setNodes((current) => changes.applyTo(current))
               }
-              onEdgesChange={(changes: EdgeChange<ArchitectureFlowEdge>[]) =>
-                setEdges((current) => applyEdgeChanges(changes, current))
+              onEdgesChange={(changes) =>
+                setEdges((current) => changes.applyTo(current))
               }
               onNodeClick={(_, node) => {
                 setContextMenu(null)
@@ -1321,7 +1317,8 @@ function ArchitectureApp({
                 }
               }}
               fitView
-              fitViewOptions={{ padding: 0.12, maxZoom: 0.72 }}
+              fitViewOptions={{ padding: graphFitOptions.padding, maxZoom: 0.72 }}
+              elevateEdgesOnSelect={false}
               minZoom={0.1}
               maxZoom={1.8}
               proOptions={{ hideAttribution: false }}

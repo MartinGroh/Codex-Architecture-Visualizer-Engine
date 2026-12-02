@@ -23,6 +23,8 @@ public sealed class FileAgentActivityStore(TimeProvider timeProvider) : IAgentAc
     private const int MaxCachedWorkspaces = 64;
     private static readonly TimeSpan ActiveWindow = TimeSpan.FromMinutes(5);
     private static readonly TimeSpan RecentEditWindow = TimeSpan.FromMinutes(5);
+    private static readonly TimeSpan JournalReconciliationInterval = TimeSpan.FromSeconds(15);
+    private static readonly TimeSpan QuietTelemetryRecheckInterval = TimeSpan.FromMinutes(1);
     private readonly object _cacheGate = new();
     private readonly Dictionary<string, JournalCache> _journalCaches = new(
         OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
@@ -41,6 +43,43 @@ public sealed class FileAgentActivityStore(TimeProvider timeProvider) : IAgentAc
         return read.Events.Count == 0 && read.Errors.Count == 0
             ? AgentActivityOverlay.Empty
             : Project(read.Events, graph, timeProvider.GetUtcNow(), read.Errors);
+    }
+
+    /// <inheritdoc />
+    public async Task<IReadOnlyList<AgentActivity>> ReadForTelemetryAsync(string workspaceRoot, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        var directory = GetActivityDirectory(workspaceRoot);
+        if (!Directory.Exists(directory)) return [];
+
+        var cache = GetJournalCache(directory);
+        await cache.Gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            var started = timeProvider.GetTimestamp();
+            var version = GetJournalVersion(workspaceRoot, directory);
+            if (cache.QuietTelemetry is { } previous && previous.Version == version
+                && timeProvider.GetUtcNow() >= previous.ProjectedAtUtc
+                && timeProvider.GetElapsedTime(previous.ScannedAt, started) < QuietTelemetryRecheckInterval)
+            {
+                return previous.Agents;
+            }
+
+            var read = await RefreshEventsAsync(workspaceRoot, directory, cache, cancellationToken).ConfigureAwait(false);
+            var now = timeProvider.GetUtcNow();
+            var bindings = BuildLegacyMainDeclarationBindings(read.Events, now);
+            var agents = ProjectAgents(OrderEvents(read.Events), bindings, now);
+            // Only use the clock-independent projection after the liveness and legacy
+            // declaration-binding window has passed for every retained event.
+            cache.QuietTelemetry = read.Errors.Count == 0 && read.Events.All(item => now - item.OccurredAtUtc > ActiveWindow)
+                ? new TelemetryScan(started, version, now, agents)
+                : null;
+            return agents;
+        }
+        finally
+        {
+            cache.Gate.Release();
+        }
     }
 
     /// <inheritdoc />
@@ -201,11 +240,53 @@ public sealed class FileAgentActivityStore(TimeProvider timeProvider) : IAgentAc
     public Task<CodexTaskBinding?> ResolveExactAsync(string workspaceRoot, string sessionId, CancellationToken cancellationToken) =>
         ResolveTaskAsync(workspaceRoot, sessionId, cancellationToken);
 
+    /// <inheritdoc />
+    public async Task<CodexTaskBinding?> ResolveForReconciliationAsync(
+        string workspaceRoot, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        var directory = GetActivityDirectory(workspaceRoot);
+        if (!Directory.Exists(directory)) return null;
+
+        var cache = GetJournalCache(directory);
+        await cache.Gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            // Hooks and scope declarations publish new records by rename. An inbox or marker
+            // change reopens only this workspace. Periodic reconciliation also catches in-place
+            // repairs and filesystems with coarse directory timestamps.
+            var started = timeProvider.GetTimestamp();
+            var version = GetJournalVersion(workspaceRoot, directory);
+            if (cache.Reconciliation is { } previous
+                && previous.Version == version
+                && timeProvider.GetElapsedTime(previous.ScannedAt, started) < JournalReconciliationInterval
+                && !Cave.Infrastructure.Conversation.EphemeralConversationSession.IsMarked(
+                    workspaceRoot, previous.Binding?.SessionId))
+            {
+                return previous.Binding;
+            }
+
+            var read = await RefreshEventsAsync(workspaceRoot, directory, cache, cancellationToken).ConfigureAwait(false);
+            var binding = ProjectTaskBinding(read.Events, exactSessionId: null);
+            cache.Reconciliation = new ReconciliationScan(started, version, binding);
+            return binding;
+        }
+        finally
+        {
+            cache.Gate.Release();
+        }
+    }
+
     private async Task<CodexTaskBinding?> ResolveTaskAsync(
         string workspaceRoot, string? exactSessionId, CancellationToken cancellationToken)
     {
         var read = await ReadEventsAsync(workspaceRoot, cancellationToken).ConfigureAwait(false);
-        var mainEvents = read.Events
+        return ProjectTaskBinding(read.Events, exactSessionId);
+    }
+
+    private static CodexTaskBinding? ProjectTaskBinding(IReadOnlyList<ActivityEvent> events, string? exactSessionId)
+    {
+        var mainEvents = events
             .Where(item => item.IsSubagent is not true && !string.IsNullOrWhiteSpace(item.SessionId)
                 && (exactSessionId is null || StringComparer.Ordinal.Equals(item.SessionId.Trim(), exactSessionId)))
             .OrderBy(item => item.OccurredAtUtc)
@@ -316,97 +397,100 @@ public sealed class FileAgentActivityStore(TimeProvider timeProvider) : IAgentAc
         await cache.Gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            // CONSTRAINT: the bridge resolves every registered task every second. Reopening
-            // unchanged journals made an idle viewer deserialize tens of thousands of files
-            // per pass. Cache only decoded records, never task bindings or time-based overlays.
-            // Enumerated metadata detects cross-process additions, replacement and deletion.
-            var retainedFiles = new DirectoryInfo(directory).EnumerateFiles("*.json", SearchOption.TopDirectoryOnly)
-                .OrderByDescending(file => file.Name, StringComparer.Ordinal)
-                .Take(MaxProjectedEvents)
-                .OrderBy(file => file.Name, StringComparer.Ordinal)
-                .ToArray();
-            var retainedPaths = retainedFiles.Select(file => file.FullName).ToHashSet(StringComparer.Ordinal);
-            foreach (var removed in cache.Events.Keys.Where(path => !retainedPaths.Contains(path)).ToArray())
-            {
-                cache.Events.Remove(removed);
-            }
-
-            var events = new List<ActivityEvent>(retainedFiles.Length);
-            var errors = new List<string>();
-            var ephemeralSessions = new Dictionary<string, bool>(StringComparer.Ordinal);
-            foreach (var file in retainedFiles)
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-                var path = file.FullName;
-                try
-                {
-                    var stamp = EventStamp.From(file);
-                    if (!cache.Events.TryGetValue(path, out var cached) || cached.Stamp != stamp)
-                    {
-                        cache.Events.Remove(path);
-                        ActivityEvent? activityEvent;
-                        string? error = null;
-                        try
-                        {
-                            await using var stream = File.OpenRead(path);
-                            activityEvent = await JsonSerializer.DeserializeAsync<ActivityEvent>(
-                                stream, JsonOptions, cancellationToken).ConfigureAwait(false);
-                            if (activityEvent is null || activityEvent.SchemaVersion != 1)
-                            {
-                                error = $"{file.Name} has an unsupported activity schema.";
-                                activityEvent = null;
-                            }
-                        }
-                        catch (JsonException exception)
-                        {
-                            activityEvent = null;
-                            error = $"{file.Name}: {exception.Message}";
-                        }
-
-                        cached = new CachedEvent(stamp, activityEvent, error);
-                        file.Refresh();
-                        if (file.Exists && EventStamp.From(file) == stamp)
-                        {
-                            cache.Events[path] = cached;
-                        }
-                    }
-
-                    if (cached.Error is { } diagnostic)
-                    {
-                        errors.Add(diagnostic);
-                    }
-                    else if (cached.Event is { } activityEvent)
-                    {
-                        // Markers can arrive after their event. Recheck each session on every
-                        // read rather than caching a previous privacy/ephemeral decision.
-                        if (activityEvent.SessionId is { } sessionId)
-                        {
-                            if (!ephemeralSessions.TryGetValue(sessionId, out var ephemeral))
-                            {
-                                ephemeral = Cave.Infrastructure.Conversation.EphemeralConversationSession.IsMarked(
-                                    workspaceRoot, sessionId);
-                                ephemeralSessions[sessionId] = ephemeral;
-                            }
-                            if (ephemeral) continue;
-                        }
-                        events.Add(activityEvent);
-                    }
-                }
-                catch (IOException exception)
-                {
-                    // File sharing errors are transient even if metadata does not change.
-                    // Never retain a failed open as an immutable decoded-record cache entry.
-                    cache.Events.Remove(path);
-                    if (File.Exists(path)) errors.Add($"{file.Name}: {exception.Message}");
-                }
-            }
-
-            return new ActivityRead(events, errors);
+            return await RefreshEventsAsync(workspaceRoot, directory, cache, cancellationToken).ConfigureAwait(false);
         }
         finally
         {
             cache.Gate.Release();
         }
+    }
+
+    private static async Task<ActivityRead> RefreshEventsAsync(
+        string workspaceRoot, string directory, JournalCache cache, CancellationToken cancellationToken)
+    {
+        // Enumerated metadata detects cross-process additions, replacement and deletion.
+        var retainedFiles = new DirectoryInfo(directory).EnumerateFiles("*.json", SearchOption.TopDirectoryOnly)
+            .OrderByDescending(file => file.Name, StringComparer.Ordinal)
+            .Take(MaxProjectedEvents)
+            .OrderBy(file => file.Name, StringComparer.Ordinal)
+            .ToArray();
+        var retainedPaths = retainedFiles.Select(file => file.FullName).ToHashSet(StringComparer.Ordinal);
+        foreach (var removed in cache.Events.Keys.Where(path => !retainedPaths.Contains(path)).ToArray())
+        {
+            cache.Events.Remove(removed);
+        }
+
+        var events = new List<ActivityEvent>(retainedFiles.Length);
+        var errors = new List<string>();
+        var ephemeralSessions = new Dictionary<string, bool>(StringComparer.Ordinal);
+        foreach (var file in retainedFiles)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var path = file.FullName;
+            try
+            {
+                var stamp = EventStamp.From(file);
+                if (!cache.Events.TryGetValue(path, out var cached) || cached.Stamp != stamp)
+                {
+                    cache.Events.Remove(path);
+                    ActivityEvent? activityEvent;
+                    string? error = null;
+                    try
+                    {
+                        await using var stream = File.OpenRead(path);
+                        activityEvent = await JsonSerializer.DeserializeAsync<ActivityEvent>(
+                            stream, JsonOptions, cancellationToken).ConfigureAwait(false);
+                        if (activityEvent is null || activityEvent.SchemaVersion != 1)
+                        {
+                            error = $"{file.Name} has an unsupported activity schema.";
+                            activityEvent = null;
+                        }
+                    }
+                    catch (JsonException exception)
+                    {
+                        activityEvent = null;
+                        error = $"{file.Name}: {exception.Message}";
+                    }
+
+                    cached = new CachedEvent(stamp, activityEvent, error);
+                    file.Refresh();
+                    if (file.Exists && EventStamp.From(file) == stamp)
+                    {
+                        cache.Events[path] = cached;
+                    }
+                }
+
+                if (cached.Error is { } diagnostic)
+                {
+                    errors.Add(diagnostic);
+                }
+                else if (cached.Event is { } activityEvent)
+                {
+                    // Markers can arrive after their event. Recheck each session on every
+                    // read rather than caching a previous privacy/ephemeral decision.
+                    if (activityEvent.SessionId is { } sessionId)
+                    {
+                        if (!ephemeralSessions.TryGetValue(sessionId, out var ephemeral))
+                        {
+                            ephemeral = Cave.Infrastructure.Conversation.EphemeralConversationSession.IsMarked(
+                                workspaceRoot, sessionId);
+                            ephemeralSessions[sessionId] = ephemeral;
+                        }
+                        if (ephemeral) continue;
+                    }
+                    events.Add(activityEvent);
+                }
+            }
+            catch (IOException exception)
+            {
+                // File sharing errors are transient even if metadata does not change.
+                // Never retain a failed open as an immutable decoded-record cache entry.
+                cache.Events.Remove(path);
+                if (File.Exists(path)) errors.Add($"{file.Name}: {exception.Message}");
+            }
+        }
+
+        return new ActivityRead(events, errors);
     }
 
     private JournalCache GetJournalCache(string directory)
@@ -432,8 +516,20 @@ public sealed class FileAgentActivityStore(TimeProvider timeProvider) : IAgentAc
     {
         internal SemaphoreSlim Gate { get; } = new(1, 1);
         internal Dictionary<string, CachedEvent> Events { get; } = new(StringComparer.Ordinal);
+        internal ReconciliationScan? Reconciliation { get; set; }
+        internal TelemetryScan? QuietTelemetry { get; set; }
         internal long LastUsed { get; set; }
     }
+
+    private static JournalVersion GetJournalVersion(string workspaceRoot, string directory) => new(
+        Directory.GetLastWriteTimeUtc(directory),
+        Directory.GetLastWriteTimeUtc(Path.Combine(workspaceRoot, Cave.Infrastructure.Conversation.EphemeralConversationSession.MarkerDirectory)));
+
+    private readonly record struct JournalVersion(DateTime JournalWrite, DateTime MarkerWrite);
+
+    private sealed record ReconciliationScan(long ScannedAt, JournalVersion Version, CodexTaskBinding? Binding);
+
+    private sealed record TelemetryScan(long ScannedAt, JournalVersion Version, DateTimeOffset ProjectedAtUtc, IReadOnlyList<AgentActivity> Agents);
 
     private readonly record struct EventStamp(long Length, long LastWriteTicks, long CreationTicks)
     {
@@ -449,30 +545,8 @@ public sealed class FileAgentActivityStore(TimeProvider timeProvider) : IAgentAc
         List<string> errors)
     {
         var declarationBindings = BuildLegacyMainDeclarationBindings(events, now);
-        var agents = new Dictionary<string, AgentAccumulator>(StringComparer.Ordinal);
-        foreach (var activityEvent in OrderEvents(events))
-        {
-            var agentId = ResolveAgentId(activityEvent, declarationBindings);
-            if (agentId is null)
-            {
-                continue;
-            }
-
-            if (!agents.TryGetValue(agentId, out var agent))
-            {
-                agent = new AgentAccumulator(agentId, activityEvent.OccurredAtUtc);
-                agents.Add(agentId, agent);
-            }
-
-            agent.Apply(activityEvent);
-        }
-
-        var projectedAgents = agents.Values
-            .Select(agent => agent.Build(now))
-            .OrderByDescending(agent => agent.State == AgentWorkState.Active)
-            .ThenBy(agent => agent.IsSubagent)
-            .ThenByDescending(agent => agent.UpdatedAtUtc)
-            .ToArray();
+        var orderedEvents = OrderEvents(events).ToArray();
+        var projectedAgents = ProjectAgents(orderedEvents, declarationBindings, now);
         var agentIds = projectedAgents.Select(agent => agent.AgentId).ToHashSet(StringComparer.Ordinal);
 
         var nodesByPath = BuildNodesByPath(graph);
@@ -485,7 +559,7 @@ public sealed class FileAgentActivityStore(TimeProvider timeProvider) : IAgentAc
             .ThenByDescending(item => item.EventId, StringComparer.Ordinal)
             .FirstOrDefault();
 
-        foreach (var activityEvent in OrderEvents(events))
+        foreach (var activityEvent in orderedEvents)
         {
             var agentId = ResolveAgentId(activityEvent, declarationBindings);
             if (agentId is null || !agentIds.Contains(agentId))
@@ -570,6 +644,29 @@ public sealed class FileAgentActivityStore(TimeProvider timeProvider) : IAgentAc
         };
     }
 
+    private static AgentActivity[] ProjectAgents(
+        IEnumerable<ActivityEvent> orderedEvents, Dictionary<string, string> declarationBindings, DateTimeOffset now)
+    {
+        var agents = new Dictionary<string, AgentAccumulator>(StringComparer.Ordinal);
+        foreach (var activityEvent in orderedEvents)
+        {
+            var agentId = ResolveAgentId(activityEvent, declarationBindings);
+            if (agentId is null) continue;
+            if (!agents.TryGetValue(agentId, out var agent))
+            {
+                agent = new AgentAccumulator(agentId, activityEvent.OccurredAtUtc);
+                agents.Add(agentId, agent);
+            }
+            agent.Apply(activityEvent);
+        }
+
+        return agents.Values.Select(agent => agent.Build(now))
+            .OrderByDescending(agent => agent.State == AgentWorkState.Active)
+            .ThenBy(agent => agent.IsSubagent)
+            .ThenByDescending(agent => agent.UpdatedAtUtc)
+            .ToArray();
+    }
+
     private static IOrderedEnumerable<ActivityEvent> OrderEvents(IEnumerable<ActivityEvent> events) =>
         events.OrderBy(item => item.OccurredAtUtc)
             // Lifecycle completion wins timestamp ties so an active tool or declaration cannot
@@ -641,6 +738,17 @@ public sealed class FileAgentActivityStore(TimeProvider timeProvider) : IAgentAc
         IReadOnlyList<ActivityEvent> events,
         DateTimeOffset now)
     {
+        var declarations = events.Where(item =>
+                item.Kind.Equals("ScopeDeclared", StringComparison.OrdinalIgnoreCase)
+                && item.IsSubagent is not true
+                && item.BindToObservedMainTask is not false
+                && string.IsNullOrWhiteSpace(item.SessionId)
+                && !string.IsNullOrWhiteSpace(item.AgentId)
+                && now - item.OccurredAtUtc <= ActiveWindow)
+            .ToArray();
+        var bindings = new Dictionary<string, string>(StringComparer.Ordinal);
+        if (declarations.Length == 0) return bindings;
+
         var activeObservedMainSessions = events
             .Where(item => !item.Kind.Equals("ScopeDeclared", StringComparison.OrdinalIgnoreCase)
                 && item.IsSubagent is not true
@@ -657,19 +765,8 @@ public sealed class FileAgentActivityStore(TimeProvider timeProvider) : IAgentAc
             .Where(session => !IsTerminal(session.Latest.Kind)
                 && now - session.Latest.OccurredAtUtc <= ActiveWindow)
             .ToArray();
-        if (activeObservedMainSessions.Length == 0)
-        {
-            return new Dictionary<string, string>(StringComparer.Ordinal);
-        }
-
-        var bindings = new Dictionary<string, string>(StringComparer.Ordinal);
-        foreach (var declaration in events.Where(item =>
-                     item.Kind.Equals("ScopeDeclared", StringComparison.OrdinalIgnoreCase)
-                     && item.IsSubagent is not true
-                     && item.BindToObservedMainTask is not false
-                     && string.IsNullOrWhiteSpace(item.SessionId)
-                     && !string.IsNullOrWhiteSpace(item.AgentId)
-                     && now - item.OccurredAtUtc <= ActiveWindow))
+        if (activeObservedMainSessions.Length == 0) return bindings;
+        foreach (var declaration in declarations)
         {
             // Compatibility for declarations written before AppendScopeAsync carried the hook-bound
             // session id. The closest live main session is the only defensible owner of fresh scope

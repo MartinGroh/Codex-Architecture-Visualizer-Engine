@@ -241,11 +241,14 @@ public sealed class CodexConversationBridge : IConversationControl, IDisposable
 
     private async Task<bool> ProcessWorkspaceAsync(string workspaceRoot, CancellationToken cancellationToken)
     {
-        var binding = await _taskLocator.ResolveAsync(workspaceRoot, cancellationToken).ConfigureAwait(false);
         var pending = await ConversationControlJournal.ReadPendingAsync(
                 workspaceRoot,
                 _instanceId,
                 cancellationToken)
+            .ConfigureAwait(false);
+        var binding = await (pending.Count == 0
+                ? _taskLocator.ResolveForReconciliationAsync(workspaceRoot, cancellationToken)
+                : _taskLocator.ResolveAsync(workspaceRoot, cancellationToken))
             .ConfigureAwait(false);
         if (binding is null)
         {

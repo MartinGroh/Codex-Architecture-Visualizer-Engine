@@ -15,6 +15,52 @@ namespace Cave.Tests;
 /// </summary>
 public sealed class CaveToolsLiveTests
 {
+    /// <summary>Quiet subscribers share one reconciliation while active work retains the faster cadence.</summary>
+    [Fact]
+    public async Task SubscribersShareOneOverlayReadPerWorkspace()
+    {
+        var workspaceRoot = Path.Combine(Path.GetTempPath(), "cave-tests", Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(workspaceRoot);
+        var clock = new MutableTimeProvider(DateTimeOffset.UnixEpoch);
+        var activity = new CountingActivityStore();
+        try
+        {
+            var snapshots = new ArchitectureSnapshotService(new SampleSemanticIndex(),
+                new GitDeltaService(new EmptyGitDeltaProvider(), GitBaselineRequest.Upstream), activity,
+                new WorkspaceConversationService(new FileConversationStore(), new DemoCodexGoalProvider(clock), clock),
+                clock, TestTelemetry.Create());
+            await using var monitor = new WorkspaceGraphMonitor(workspaceRoot, snapshots, clock);
+            var initial = await monitor.GetCurrentAsync(CancellationToken.None);
+            var reads = activity.ReadCount;
+
+            clock.Advance(TimeSpan.FromSeconds(2));
+            await Task.WhenAll(Enumerable.Range(0, 4).Select(_ => monitor.WaitForUpdateAsync(
+                initial.Version, TimeSpan.FromMilliseconds(100), CancellationToken.None)));
+            Assert.Equal(reads, activity.ReadCount);
+
+            clock.Advance(TimeSpan.FromSeconds(13));
+            activity.Overlay = AgentActivityOverlay.Empty with
+            {
+                Agents = [new("agent", "main", false, AgentWorkState.Active, AgentActivityPhase.Reading,
+                    null, true, false, clock.GetUtcNow(), clock.GetUtcNow())],
+            };
+            var updates = await Task.WhenAll(Enumerable.Range(0, 4).Select(_ => monitor.WaitForUpdateAsync(
+                initial.Version, TimeSpan.FromSeconds(2), CancellationToken.None)));
+            Assert.All(updates, update => Assert.Equal(initial.Version + 1, update.Version));
+            Assert.Equal(reads + 1, activity.ReadCount);
+
+            clock.Advance(TimeSpan.FromSeconds(2));
+            activity.Overlay = AgentActivityOverlay.Empty;
+            var idle = await monitor.WaitForUpdateAsync(updates[0].Version, TimeSpan.FromSeconds(2), CancellationToken.None);
+            Assert.Empty(idle.Snapshot.Activity.Agents);
+            Assert.Equal(reads + 2, activity.ReadCount);
+        }
+        finally
+        {
+            Directory.Delete(workspaceRoot, recursive: true);
+        }
+    }
+
     /// <summary>
     /// Verifies that a client read publishes an expired activity state without requiring another file event.
     /// </summary>
@@ -281,6 +327,7 @@ public sealed class CaveToolsLiveTests
     {
         var workspaceRoot = Path.Combine(Path.GetTempPath(), "cave-tests", Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(workspaceRoot);
+        var clock = new MutableTimeProvider(DateTimeOffset.UnixEpoch);
         try
         {
             var conversations = new MutableConversationStore
@@ -291,15 +338,16 @@ public sealed class CaveToolsLiveTests
             var goals = new MutableGoalProvider();
             var service = new ArchitectureSnapshotService(new SampleSemanticIndex(),
                 new GitDeltaService(new EmptyGitDeltaProvider(), GitBaselineRequest.Upstream),
-                new FileAgentActivityStore(TimeProvider.System),
-                new WorkspaceConversationService(conversations, goals, TimeProvider.System), TimeProvider.System, TestTelemetry.Create());
-            await using var monitor = new WorkspaceGraphMonitorFactory(service, TimeProvider.System).Create(workspaceRoot);
+                new FileAgentActivityStore(clock),
+                new WorkspaceConversationService(conversations, goals, clock), clock, TestTelemetry.Create());
+            await using var monitor = new WorkspaceGraphMonitorFactory(service, clock).Create(workspaceRoot);
             var initial = await monitor.GetCurrentAsync(CancellationToken.None);
             goals.Result = goals.Result with { RetrievedAtUtc = DateTimeOffset.UnixEpoch.AddSeconds(16) };
             var sameGoal = await monitor.GetCurrentAsync(CancellationToken.None);
             Assert.Equal(initial.Version, sameGoal.Version);
 
             goals.Result = goals.Result with { Goal = goals.Result.Goal! with { TokensUsed = 25 } };
+            clock.Advance(TimeSpan.FromSeconds(15));
             var changed = await monitor.WaitForUpdateAsync(initial.Version, TimeSpan.FromSeconds(1), CancellationToken.None);
             Assert.True(changed.Version > initial.Version);
             Assert.True(changed.ConversationChanged);
@@ -427,6 +475,10 @@ public sealed class CaveToolsLiveTests
         private DateTimeOffset _now = now;
         private readonly object _gate = new();
 
+        public override long TimestampFrequency => TimeSpan.TicksPerSecond;
+
+        public override long GetTimestamp() => GetUtcNow().UtcTicks;
+
         public override DateTimeOffset GetUtcNow()
         {
             lock (_gate)
@@ -442,5 +494,20 @@ public sealed class CaveToolsLiveTests
                 _now += duration;
             }
         }
+    }
+
+    private sealed class CountingActivityStore : IAgentActivityStore
+    {
+        internal int ReadCount { get; private set; }
+        internal AgentActivityOverlay Overlay { get; set; } = AgentActivityOverlay.Empty;
+
+        public Task<AgentActivityOverlay> ReadAsync(string workspaceRoot, ArchitectureGraph graph, CancellationToken cancellationToken)
+        {
+            ReadCount++;
+            return Task.FromResult(Overlay);
+        }
+
+        public Task AppendScopeAsync(string workspaceRoot, AgentScopeDeclaration declaration, CancellationToken cancellationToken) =>
+            throw new NotSupportedException();
     }
 }

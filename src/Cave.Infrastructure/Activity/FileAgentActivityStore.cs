@@ -194,13 +194,20 @@ public sealed class FileAgentActivityStore(TimeProvider timeProvider) : IAgentAc
     }
 
     /// <inheritdoc />
-    public async Task<CodexTaskBinding?> ResolveAsync(
-        string workspaceRoot,
-        CancellationToken cancellationToken)
+    public Task<CodexTaskBinding?> ResolveAsync(string workspaceRoot, CancellationToken cancellationToken) =>
+        ResolveTaskAsync(workspaceRoot, null, cancellationToken);
+
+    /// <inheritdoc />
+    public Task<CodexTaskBinding?> ResolveExactAsync(string workspaceRoot, string sessionId, CancellationToken cancellationToken) =>
+        ResolveTaskAsync(workspaceRoot, sessionId, cancellationToken);
+
+    private async Task<CodexTaskBinding?> ResolveTaskAsync(
+        string workspaceRoot, string? exactSessionId, CancellationToken cancellationToken)
     {
         var read = await ReadEventsAsync(workspaceRoot, cancellationToken).ConfigureAwait(false);
         var mainEvents = read.Events
-            .Where(item => item.IsSubagent is not true && !string.IsNullOrWhiteSpace(item.SessionId))
+            .Where(item => item.IsSubagent is not true && !string.IsNullOrWhiteSpace(item.SessionId)
+                && (exactSessionId is null || StringComparer.Ordinal.Equals(item.SessionId.Trim(), exactSessionId)))
             .OrderBy(item => item.OccurredAtUtc)
             .ThenBy(item => IsTerminal(item.Kind) ? 1 : 0)
             .ThenBy(item => item.EventId, StringComparer.Ordinal)

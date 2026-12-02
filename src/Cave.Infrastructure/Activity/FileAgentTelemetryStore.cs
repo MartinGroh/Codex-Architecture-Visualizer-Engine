@@ -8,8 +8,11 @@ namespace Cave.Infrastructure.Activity;
 public sealed class FileAgentTelemetryStore(string rootPath, TimeProvider timeProvider) : IAgentTelemetryStore, IDisposable
 {
     private readonly SemaphoreSlim _readGate = new(1, 1);
+    private readonly Dictionary<string, CachedRecord> _records = new(StringComparer.Ordinal);
     private AgentTelemetryState? _cached;
     private DateTimeOffset _readAt;
+    private long _writeGeneration;
+    private long _readGeneration;
     private static readonly JsonSerializerOptions Options = new(JsonSerializerDefaults.Web);
 
     /// <summary>Gets the canonical per-user statistics directory.</summary>
@@ -25,28 +28,57 @@ public sealed class FileAgentTelemetryStore(string rootPath, TimeProvider timePr
         try
         {
             var now = timeProvider.GetUtcNow();
-            if (_cached is not null && now >= _readAt && now - _readAt < TimeSpan.FromSeconds(3)) return _cached;
+            var generation = Volatile.Read(ref _writeGeneration);
+            if (_cached is not null && generation == _readGeneration
+                && now >= _readAt && now - _readAt < TimeSpan.FromSeconds(3)) return _cached;
             var records = new List<AgentTelemetryRecord>();
+            var retainedNames = new HashSet<string>(StringComparer.Ordinal);
             var partial = false;
             try
             {
                 if (Directory.Exists(rootPath))
                 {
-                    var paths = Directory.EnumerateFiles(rootPath, "*.json").Order(StringComparer.Ordinal).Take(10_001).ToArray();
-                    partial = paths.Length > 10_000;
-                    foreach (var path in paths.Take(10_000))
+                    // Reuse decoded records across polls. Watchers and MCP tasks write to this
+                    // same directory from other processes, so each pass still checks metadata.
+                    var files = new DirectoryInfo(rootPath).EnumerateFiles("*.json")
+                        .OrderBy(file => file.Name, StringComparer.Ordinal).Take(10_001).ToArray();
+                    partial = files.Length > 10_000;
+                    foreach (var file in files.Take(10_000))
                     {
+                        cancellationToken.ThrowIfCancellationRequested();
+                        retainedNames.Add(file.Name);
                         try
                         {
-                            var record = await ReadRecordAsync(path, cancellationToken).ConfigureAwait(false);
-                            if (record is not null) records.Add(record);
+                            var stamp = RecordStamp.From(file);
+                            if (_records.TryGetValue(file.Name, out var cached) && cached.Stamp == stamp)
+                            {
+                                records.Add(cached.Record);
+                                continue;
+                            }
+                            _records.Remove(file.Name);
+                            var record = await ReadRecordAsync(file.FullName, cancellationToken).ConfigureAwait(false);
+                            if (record is null) continue;
+                            records.Add(record);
+                            file.Refresh();
+                            if (file.Exists && RecordStamp.From(file) == stamp)
+                            {
+                                _records[file.Name] = new CachedRecord(stamp, record);
+                            }
                         }
                         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or JsonException or InvalidDataException)
-                        { partial = true; }
+                        {
+                            _records.Remove(file.Name);
+                            partial = true;
+                        }
                     }
                 }
             }
             catch (Exception exception) when (exception is IOException or UnauthorizedAccessException) { partial = true; }
+            foreach (var removed in _records.Keys.Where(name => !retainedNames.Contains(name)).ToArray())
+            {
+                _records.Remove(removed);
+            }
+            _readGeneration = generation;
             _readAt = now;
             return _cached = new(records, partial ? "Some retained statistics records could not be read; totals have partial coverage." : null);
         }
@@ -76,10 +108,10 @@ public sealed class FileAgentTelemetryStore(string rootPath, TimeProvider timePr
                     await stream.FlushAsync(cancellationToken).ConfigureAwait(false);
                 }
                 await AtomicFilePublisher.PublishAsync(temporary, destination, cancellationToken).ConfigureAwait(false);
+                Interlocked.Increment(ref _writeGeneration);
             }
             finally { if (File.Exists(temporary)) File.Delete(temporary); }
         }
-        _cached = null;
     }
 
     private static async Task<AgentTelemetryRecord?> ReadRecordAsync(string path, CancellationToken cancellationToken)
@@ -129,4 +161,10 @@ public sealed class FileAgentTelemetryStore(string rootPath, TimeProvider timePr
     }
 
     private sealed record Document(int SchemaVersion, AgentTelemetryRecord Record);
+    private sealed record CachedRecord(RecordStamp Stamp, AgentTelemetryRecord Record);
+    private readonly record struct RecordStamp(long Length, long LastWriteTicks, long CreationTicks)
+    {
+        internal static RecordStamp From(FileInfo file) =>
+            new(file.Length, file.LastWriteTimeUtc.Ticks, file.CreationTimeUtc.Ticks);
+    }
 }

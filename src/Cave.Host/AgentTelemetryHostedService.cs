@@ -11,9 +11,7 @@ internal sealed partial class AgentTelemetryHostedService(AgentTelemetryService 
         {
             try
             {
-                var overview = await catalog.GetOverviewAsync(stoppingToken).ConfigureAwait(false);
-                var workspaces = overview.Workspaces.Where(workspace => workspace.IsAvailable)
-                    .Select(workspace => new WorkspaceCatalogEntry(workspace.WorkspaceId, workspace.RootPath, workspace.LastSeenAtUtc)).ToArray();
+                var workspaces = await catalog.ReadAvailableProjectsAsync(stoppingToken).ConfigureAwait(false);
                 await telemetry.CollectAsync(workspaces, stoppingToken).ConfigureAwait(false);
             }
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { break; }

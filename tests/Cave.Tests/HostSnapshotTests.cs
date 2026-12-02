@@ -161,6 +161,54 @@ public sealed class HostSnapshotTests(WebApplicationFactory<Program> factory)
         Assert.Equal("Queued", payload.RootElement.GetProperty("state").GetString());
     }
 
+    /// <summary>Opaque chat replies resolve only observed main tasks on the selected workspace.</summary>
+    [Fact]
+    public async Task AgentChatReplyEndpointResolvesOnlyTheSelectedObservedTask()
+    {
+        const string firstChat = "first-chat";
+        const string secondChat = "second-chat";
+        var journal = Path.Combine(_workspaceRoot, ".cave", "activity", "inbox");
+        Directory.CreateDirectory(journal);
+        foreach (var (id, offset) in new[] { (firstChat, -2), (secondChat, -1) })
+        {
+            var occurredAtUtc = DateTimeOffset.UtcNow.AddSeconds(offset);
+            await File.WriteAllTextAsync(Path.Combine(journal, $"{occurredAtUtc:yyyyMMddHHmmssfffffff}-{id}.json"),
+                JsonSerializer.Serialize(new
+                {
+                    schemaVersion = 1,
+                    eventId = id,
+                    kind = "UserPromptSubmit",
+                    sessionId = id,
+                    turnId = "turn",
+                    occurredAtUtc,
+                    paths = Array.Empty<string>(),
+                }));
+        }
+
+        var control = new StubConversationControl();
+        using var customizedFactory = CreateSampleFactory().WithWebHostBuilder(builder =>
+            builder.ConfigureTestServices(services =>
+            {
+                services.RemoveAll<IConversationControl>();
+                services.AddSingleton<IConversationControl>(control);
+            }));
+        using var client = customizedFactory.CreateClient();
+        var workspaceId = MachineWorkspaceCatalogStore.CreateWorkspaceId(_workspaceRoot);
+        var endpoint = $"/api/agent-chat/messages?workspace={workspaceId}&task=";
+
+        using var missing = await client.PostAsJsonAsync(endpoint + AgentDisplayNames.PublicId("session:unobserved"),
+            new { text = "Do not send" });
+        Assert.Equal(System.Net.HttpStatusCode.NotFound, missing.StatusCode);
+        Assert.Null(control.ExpectedSessionId);
+        using var response = await client.PostAsJsonAsync(endpoint + AgentDisplayNames.PublicId("session:" + firstChat),
+            new { text = "Reply to the first chat" });
+        Assert.Equal(System.Net.HttpStatusCode.Accepted, response.StatusCode);
+        Assert.Equal(firstChat, control.ExpectedSessionId);
+        Assert.Equal("Reply to the first chat", control.Text);
+        using var payload = JsonDocument.Parse(await response.Content.ReadAsStreamAsync());
+        Assert.False(payload.RootElement.TryGetProperty("sessionId", out _));
+    }
+
     /// <summary>
     /// Verifies that a node question preserves workspace and task identity and returns only its modal answer.
     /// </summary>
@@ -497,6 +545,12 @@ public sealed class HostSnapshotTests(WebApplicationFactory<Program> factory)
 
     private sealed class StubConversationControl : IConversationControl
     {
+        public Task SteerChatAsync(string root, string sessionId, string? text, string? messageId, CancellationToken token) =>
+            throw new NotSupportedException();
+
+        public Task<ConversationDelivery> QueueChatAsync(string root, string sessionId, string text, CancellationToken token) =>
+            QueueAsync(root, sessionId, text, token);
+
         public string? WorkspaceRoot { get; private set; }
 
         public string? ExpectedSessionId { get; private set; }

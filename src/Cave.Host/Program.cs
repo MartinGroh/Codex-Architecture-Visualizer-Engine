@@ -26,6 +26,9 @@ builder.Services.ConfigureHttpJsonOptions(options =>
 });
 builder.Services.AddSingleton(TimeProvider.System);
 builder.Services.AddSingleton(GitBaselineRequest.Upstream);
+builder.Services.AddSingleton(services => new CodexAppServerHookStatus(
+    builder.Environment.ContentRootPath, builder.Configuration["Cave:CodexCommand"],
+    services.GetRequiredService<TimeProvider>()));
 
 var demoMode = builder.Configuration.GetValue("Cave:DemoMode", false);
 if (demoMode)
@@ -154,6 +157,8 @@ app.MapGet(
     "/api/workspaces",
     async (WorkspaceCatalogService catalog, CancellationToken cancellationToken) =>
         TypedResults.Ok(await catalog.GetOverviewAsync(cancellationToken)));
+app.MapGet("/api/activity/capture", async (CodexAppServerHookStatus hooks, CancellationToken cancellationToken) =>
+    TypedResults.Ok(new { Status = demoMode ? CaveHookStatus.Demo : await hooks.ReadAsync(cancellationToken) }));
 app.MapRecentActivity();
 app.MapAgentFlow();
 app.MapAgentFlowResources();

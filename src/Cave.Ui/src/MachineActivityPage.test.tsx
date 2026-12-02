@@ -122,6 +122,7 @@ beforeEach(() => {
     refresh: vi.fn(),
   }
   feedUpdate = null
+  vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: true, json: async () => ({ status: 'Trusted' }) }))
   vi.mocked(useWorkspaceOverview).mockImplementation(() => overviewState)
   vi.mocked(connectArchitectureFeed).mockImplementation(async (onUpdate) => {
     feedUpdate = onUpdate
@@ -162,6 +163,58 @@ afterEach(() => {
 })
 
 describe('MachineActivityPage', () => {
+  it('keeps replies and drafts scoped to each active chat in the same project', async () => {
+    window.history.replaceState(null, '', '/activity?view=chats')
+    const first = 'a'.repeat(64)
+    const second = 'b'.repeat(64)
+    overviewState = { ...overviewState, workspaces: [{ ...activeWorkspace, activeAgentCount: 2 }] }
+    const conversation = structuredClone(activeUpdate)
+    conversation.snapshot.conversation.sharingEnabled = true
+    conversation.snapshot.activity.agents[0].publicId = first
+    conversation.snapshot.activity.agents.push({
+      ...conversation.snapshot.activity.agents[0], agentId: 'session:task-2', publicId: second,
+    })
+    vi.mocked(fetch).mockImplementation(async (input, init) => {
+      const url = new URL(String(input), 'http://localhost')
+      if (url.pathname.endsWith('/steer')) return new Response(null, { status: 204 })
+      if (init?.method === 'POST') {
+        return Response.json({ messageId: 'reply-id', state: 'Queued' }, { status: 202 })
+      }
+      const id = url.searchParams.get('task')
+      const label = id === first ? 'Review the API' : 'Tidy the layout'
+      return Response.json({
+        sharing: 'Shared', periodId: 'period', status: 'Available', sourceMode: 'Live',
+        agents: [{ id, parentId: null, displayName: 'Main agent', status: 'Available',
+          messages: [{
+            id: 'prompt', text: label, kind: 'Prompt', role: 'User',
+            occurredAtUtc: '2026-08-23T10:00:00Z', isTruncated: false, artifacts: [],
+          }] }],
+      })
+    })
+    render(<MachineActivityPage />)
+    expect(screen.getByRole('button', { name: 'Chats' }).getAttribute('aria-pressed')).toBe('true')
+    await waitFor(() => expect(connectArchitectureFeed).toHaveBeenCalledOnce())
+    await act(async () => feedUpdate?.(conversation))
+    const api = await screen.findByRole('textbox', { name: 'Reply to Review the API' }) as HTMLTextAreaElement
+    const layout = await screen.findByRole('textbox', { name: 'Reply to Tidy the layout' }) as HTMLTextAreaElement
+    fireEvent.change(api, { target: { value: 'Keep the endpoint typed.' } })
+    fireEvent.change(layout, { target: { value: 'Increase the chart width.' } })
+    fireEvent.keyDown(layout, { key: 'Enter' })
+    expect(await screen.findByText('Reply queued for this chat.')).toBeTruthy()
+    expect(fetch).toHaveBeenCalledWith('/api/agent-chat/messages?workspace=workspace-1&task=' + second,
+      expect.objectContaining({ method: 'POST', body: JSON.stringify({ text: 'Increase the chart width.' }) }))
+    expect(api.value).toBe('Keep the endpoint typed.')
+    expect(layout.value).toBe('')
+    fireEvent.keyDown(api, { key: 'Enter', ctrlKey: true })
+    await screen.findByText('Steered the current turn.')
+    expect(fetch).toHaveBeenCalledWith('/api/agent-chat/steer?workspace=workspace-1&task=' + first,
+      expect.objectContaining({ method: 'POST', body: JSON.stringify({ text: 'Keep the endpoint typed.' }) }))
+    fireEvent.click(screen.getByRole('button', { name: 'Steer now' }))
+    await waitFor(() => expect(screen.getAllByText('Steered the current turn.')).toHaveLength(2))
+    expect(fetch).toHaveBeenCalledWith('/api/agent-chat/steer?workspace=workspace-1&task=' + second,
+      expect.objectContaining({ method: 'POST', body: JSON.stringify({ messageId: 'reply-id' }) }))
+  })
+
   it('opens a finished agent from the light feed as an ordered list', async () => {
     window.history.replaceState(null, '', '/activity?workspace=workspace-1&agent=opaque-agent-key')
     overviewState = { ...overviewState, workspaces: [{ ...activeWorkspace, activeAgentCount: 0 }] }
@@ -200,11 +253,25 @@ describe('MachineActivityPage', () => {
 
     expect(screen.getByRole('heading', { name: 'Agent flow' })).toBeTruthy()
     expect(screen.getByRole('button', { name: 'Graph' }).getAttribute('aria-pressed')).toBe('true')
-    expect(screen.getByText('No agents are working right now.')).toBeTruthy()
+    expect(await screen.findByText(/CAVE hooks are trusted/)).toBeTruthy()
     expect(screen.getByRole('link', { name: 'Open project overview' }).getAttribute('href')).toBe('/')
     expect(screen.getByRole('link', { name: 'Open CAVE workspace overview' }).getAttribute('href')).toBe('/')
     expect(await screen.findByText('70% left')).toBeTruthy()
     expect(screen.queryByText(/per-agent token usage/i)).toBeNull()
+  })
+
+  it('explains hook trust and checks again only when asked', async () => {
+    const schedule = vi.spyOn(window, 'setInterval')
+    vi.mocked(fetch).mockResolvedValueOnce(new Response(JSON.stringify({ status: 'ReviewRequired' })))
+    const page = render(<MachineActivityPage />)
+    expect(await screen.findByText('CAVE hooks need your review')).toBeTruthy()
+    expect(screen.getByText(/open \/hooks in the Codex CLI/i)).toBeTruthy()
+    page.rerender(<MachineActivityPage />)
+    expect(fetch).toHaveBeenCalledTimes(1)
+    fireEvent.click(screen.getByRole('button', { name: 'Check hooks' }))
+    expect(await screen.findByText(/CAVE hooks are trusted/)).toBeTruthy()
+    expect(fetch).toHaveBeenCalledTimes(2)
+    expect(schedule.mock.calls.some(([, interval]) => interval === 1_000)).toBe(false)
   })
 
   it('retains work observed during the visit until its completed-project check is clicked', async () => {
@@ -233,7 +300,7 @@ describe('MachineActivityPage', () => {
     expect(screen.getByText(/Done ·/i)).toBeTruthy()
     fireEvent.click(clear)
 
-    expect(await screen.findByText('No agents are working right now.')).toBeTruthy()
+    expect(await screen.findByText('No live activity yet')).toBeTruthy()
     expect(view.container.querySelector('.machine-project-flow')).toBeNull()
   })
 

@@ -9,6 +9,15 @@ namespace Cave.Infrastructure.Demo;
 public sealed class DemoConversationControl : IConversationControl
 {
     /// <inheritdoc />
+    public Task SteerChatAsync(string workspaceRoot, string sessionId, string? text, string? messageId, CancellationToken cancellationToken) =>
+        throw new CodexTaskConflictException("The fixed CAVE demo is not connected to a Codex task.");
+
+    /// <inheritdoc />
+    public Task<ConversationDelivery> QueueChatAsync(
+        string workspaceRoot, string sessionId, string text, CancellationToken cancellationToken) =>
+        throw new CodexTaskConflictException("The fixed CAVE demo is not connected to a Codex task.");
+
+    /// <inheritdoc />
     public Task<ConversationDelivery> QueueAsync(
         string workspaceRoot,
         string expectedSessionId,

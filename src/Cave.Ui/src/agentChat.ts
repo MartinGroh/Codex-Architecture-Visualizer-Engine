@@ -105,7 +105,10 @@ function readChatResponse(value: unknown): AgentChatResponse {
 }
 
 /** One cancelable refresh loop for the selected task, shared by all visible panes. */
-export function useAgentChat(workspaceId: string, taskId: string | null | undefined, sharingEnabled: boolean | null): AgentChatSession {
+export function useAgentChat(
+  workspaceId: string, taskId: string | null | undefined, sharingEnabled: boolean | null,
+  intervalMs: number | null = pollIntervalMs,
+): AgentChatSession {
   const scope = taskId ? new URLSearchParams({ workspace: workspaceId, task: taskId }).toString() : null
   const allowed = scope !== null && sharingEnabled !== false
   const [version, refresh] = useState(0)
@@ -113,7 +116,7 @@ export function useAgentChat(workspaceId: string, taskId: string | null | undefi
   if (state && (!allowed || state.scope !== scope)) setState(null)
 
   useEffect(() => {
-    if (!allowed || scope === null) return
+    if (!allowed || scope === null || intervalMs === null) return
     let disposed = false
     let activeRequest: AbortController | null = null
     let timer: number | undefined
@@ -122,7 +125,7 @@ export function useAgentChat(workspaceId: string, taskId: string | null | undefi
       if (disposed || activeRequest || document.hidden) return
       const request = new AbortController()
       activeRequest = request
-      let delay = pollIntervalMs
+      let delay = intervalMs
       let timedOut = false
       const deadline = window.setTimeout(() => {
         timedOut = true
@@ -166,7 +169,7 @@ export function useAgentChat(workspaceId: string, taskId: string | null | undefi
       window.clearTimeout(timer)
       document.removeEventListener('visibilitychange', onVisibilityChange)
     }
-  }, [allowed, scope, version])
+  }, [allowed, scope, version, intervalMs])
 
   const snapshot = allowed && state?.scope === scope ? state : null
   const response = snapshot?.response ?? null

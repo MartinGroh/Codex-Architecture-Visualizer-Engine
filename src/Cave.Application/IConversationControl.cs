@@ -14,6 +14,9 @@ public interface ICodexTaskLocator
     /// <param name="cancellationToken">Signals that the read should stop.</param>
     /// <returns>The exact task binding, or <see langword="null"/> when none has been observed.</returns>
     Task<CodexTaskBinding?> ResolveAsync(string workspaceRoot, CancellationToken cancellationToken);
+
+    /// <summary>Resolves one observed main task independently of other tasks in the same workspace.</summary>
+    Task<CodexTaskBinding?> ResolveExactAsync(string workspaceRoot, string sessionId, CancellationToken cancellationToken);
 }
 
 /// <summary>
@@ -21,6 +24,12 @@ public interface ICodexTaskLocator
 /// </summary>
 public interface IConversationControl
 {
+    /// <summary>Queues a message to a chat whose exact task identity was resolved from observed evidence.</summary>
+    Task<ConversationDelivery> QueueChatAsync(string workspaceRoot, string sessionId, string text, CancellationToken cancellationToken);
+
+    /// <summary>Steers the current owned turn with a fresh draft or a queued delivery.</summary>
+    Task SteerChatAsync(string workspaceRoot, string sessionId, string? text, string? messageId, CancellationToken cancellationToken);
+
     /// <summary>
     /// Durably queues a browser message after verifying the expected task identity.
     /// </summary>
@@ -55,6 +64,13 @@ public interface IConversationControl
 /// </summary>
 public interface ICodexTurnRunner
 {
+    /// <summary>Gets the active turn this runner owns for the exact workspace and session.</summary>
+    string? GetOwnedTurnId(string workspaceRoot, string sessionId);
+
+    /// <summary>Sends additional user input to the expected active turn on its owning connection.</summary>
+    Task SteerAsync(string workspaceRoot, string sessionId, string expectedTurnId, string messageId,
+        string text, CancellationToken cancellationToken);
+
     /// <summary>
     /// Resumes the exact task, starts one turn, and streams public assistant messages.
     /// </summary>

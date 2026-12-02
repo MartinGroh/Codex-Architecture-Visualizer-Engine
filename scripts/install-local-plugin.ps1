@@ -396,4 +396,17 @@ Install-StableCaveViewer -SourceRoot $installedServerRoot
 Start-InstalledCaveViewer -ExecutablePath $machineViewerExecutable
 
 Write-Host "Installed cave@$marketplaceName from $pluginPath"
-Write-Host 'Start a new Codex task to load updated plugin assets. If /hooks reports review required, review and trust the changed CAVE definition once.'
+$capture = $null
+try {
+    $capture = Invoke-RestMethod -Uri "$viewerBaseUri/api/activity/capture" -TimeoutSec 12
+}
+catch {
+    # Viewer health was already verified. Keep an unavailable diagnostic distinct from installation failure.
+}
+switch ($capture.status) {
+    'Trusted' { Write-Host 'Codex trusts the CAVE activity hooks. Confirm live capture with a fresh task in an initialized worktree.' }
+    'ReviewRequired' { Write-Warning 'CAVE activity needs hook trust. In the Codex CLI, open /hooks and review and trust the current CAVE definitions.' }
+    'Disabled' { Write-Warning 'CAVE activity hooks are disabled. In the Codex CLI, open /hooks to review and enable the CAVE definitions.' }
+    'Missing' { Write-Warning 'Codex did not discover any CAVE activity hooks. Confirm that the CAVE plugin is enabled in the Codex installation the viewer uses.' }
+    default { Write-Warning 'CAVE is healthy, but hook trust could not be checked. In the Codex CLI, open /hooks to check the CAVE definitions.' }
+}

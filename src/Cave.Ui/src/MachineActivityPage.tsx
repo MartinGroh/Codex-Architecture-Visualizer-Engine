@@ -2,6 +2,7 @@ import { AgentCompletionSummary, MainGoal } from './AgentWorkContext'
 import { AgentFlowGraph } from './AgentFlowGraph'
 import { AgentFlowCompact } from './AgentFlowCompact'
 import { AgentWall } from './AgentWall'
+import { ActiveChats } from './ActiveChats'
 import { agentDisplayName, agentFocusLabel } from './agentIdentity'
 import { useEffect, useId, useMemo, useState } from 'react'
 import {
@@ -14,6 +15,7 @@ import {
   Info,
   LayoutGrid,
   List,
+  MessageSquare,
   RefreshCw,
   Route,
 } from 'lucide-react'
@@ -37,7 +39,7 @@ import { useWorkspaceOverview } from './useWorkspaceOverview'
 const clockRefreshMs = 1_000
 const machineActivityLayoutKey = 'cave.machine-activity.layout'
 type MachineActivityLayout = 'grid' | 'list'
-type MachineActivityView = 'timeline' | 'compact' | 'graph' | 'wall'
+type MachineActivityView = 'timeline' | 'compact' | 'graph' | 'wall' | 'chats'
 type WallSelection = { workspaceId: string; taskId: string }
 const machineActivityViewKey = 'cave.machine-activity.view'
 
@@ -90,11 +92,6 @@ export function MachineActivityPage() {
   }, [visibleWorkspaceIdList, workspaces])
 
   useEffect(() => {
-    const interval = window.setInterval(() => setNowMs(Date.now()), clockRefreshMs)
-    return () => window.clearInterval(interval)
-  }, [])
-
-  useEffect(() => {
     const workspaceIds = visibleWorkspaceIds.length === 0 ? [] : visibleWorkspaceIds.split('|')
     let disposed = false
     const disconnectors: Array<() => void> = []
@@ -103,6 +100,7 @@ export function MachineActivityPage() {
       void connectArchitectureFeed(
         (update) => {
           if (disposed) return
+          setNowMs(Date.now())
           setUpdates((current) => ({ ...current, [workspaceId]: update }))
           setFeedErrors((current) => {
             if (!(workspaceId in current)) return current
@@ -137,6 +135,26 @@ export function MachineActivityPage() {
     const latestUpdate = updates[workspace.workspaceId]
     return latestUpdate === undefined ? [] : [{ workspace, update: latestUpdate }]
   }), [updates, visibleWorkspaces])
+  const hasTimelineSources = sources.length > 0
+  useEffect(() => {
+    if (!hasTimelineSources) return
+    let interval: number | undefined
+    const scheduleClock = () => {
+      window.clearInterval(interval)
+      if (document.hidden) return
+      interval = window.setInterval(() => setNowMs(Date.now()), clockRefreshMs)
+    }
+    const updateVisibility = () => {
+      if (!document.hidden) setNowMs(Date.now())
+      scheduleClock()
+    }
+    scheduleClock()
+    document.addEventListener('visibilitychange', updateVisibility)
+    return () => {
+      document.removeEventListener('visibilitychange', updateVisibility)
+      window.clearInterval(interval)
+    }
+  }, [hasTimelineSources])
   const timelines = useMemo(
     () => buildMachineActivityTimelines(sources, nowMs),
     [nowMs, sources],
@@ -199,9 +217,9 @@ export function MachineActivityPage() {
   }
   const wallLanes = selectedWall?.timeline.lanes.filter((lane) =>
     observedTaskRoot(selectedWall.timeline.lanes, lane.agent.agentId)?.agent.publicId === selectedWall.taskId) ?? []
-  const focusedCanvas = view === 'wall' || view === 'graph' && displayWorkspaces.length === 1
+  const focusedCanvas = view === 'chats' || view === 'wall' || view === 'graph' && displayWorkspaces.length === 1
   return (
-    <MachinePageFrame className={`machine-activity-page${focusedCanvas ? ' machine-activity-page--focused' : ''}`}>
+    <MachinePageFrame className={`machine-activity-page${focusedCanvas ? ' machine-activity-page--focused' : ''}${view === 'chats' ? ' machine-activity-page--chats' : ''}`}>
       <section className="dashboard-content machine-activity-content">
         <div className="machine-activity-overview">
           <div className="machine-activity-heading">
@@ -221,6 +239,7 @@ export function MachineActivityPage() {
               <div className="machine-activity-layout-toggle" role="group" aria-label="Agent flow view">
                 <button type="button" aria-pressed={view === 'graph'} className={view === 'graph' ? 'is-active' : ''} onClick={() => selectView('graph')}><Route size={14} /> Graph</button>
                 <button type="button" aria-pressed={view === 'wall'} className={view === 'wall' ? 'is-active' : ''} onClick={() => switchToWall(null)}><LayoutGrid size={14} /> Wall</button>
+                <button type="button" aria-pressed={view === 'chats'} className={view === 'chats' ? 'is-active' : ''} onClick={() => selectView('chats')}><MessageSquare size={14} /> Chats</button>
                 <button type="button" aria-pressed={view === 'timeline'} className={view === 'timeline' ? 'is-active' : ''} onClick={() => selectView('timeline')}><Route size={14} /> Timeline</button>
                 <button type="button" aria-pressed={view === 'compact'} className={view === 'compact' ? 'is-active' : ''} onClick={() => selectView('compact')}><List size={14} /> Compact</button>
               </div>
@@ -273,7 +292,12 @@ export function MachineActivityPage() {
           </div>
         )}
 
-        {view === 'wall' ? <div className="machine-agent-wall">
+        {view === 'chats' ? (
+          sources.length > 0 || activeAgentCount > 0
+            ? <ActiveChats sources={sources.filter(({ workspace }) => requestedWorkspaceId === null || requestedWorkspaceId === workspace.workspaceId)}
+                nowMs={nowMs} />
+            : isLoading ? <p role="status">Finding active Codex chats…</p> : <ActivityCaptureEmpty canCheck={error === null} />
+        ) : view === 'wall' ? <div className="machine-agent-wall">
           {wallChoices.length > 0 && (wallChoices.length > 1 || !selectedWall) && <label className="machine-activity-project-select">
             <span>Task</span>
             <select value={selectedWall?.key ?? ''} onChange={(event) => {
@@ -289,6 +313,8 @@ export function MachineActivityPage() {
           {selectedWall ? <AgentWall key={selectedWall.key} workspaceId={selectedWall.workspaceId}
             taskId={selectedWall.taskId} lanes={wallLanes} sharingEnabled={selectedWall.timeline.sharingEnabled}
             onBack={() => selectView('graph')} />
+            : wallChoices.length === 0 && activeAgentCount === 0 && !isLoading && error === null
+              && displayWorkspaces.length === 0 ? <ActivityCaptureEmpty />
             : <p role="status">{wallChoices.length === 0
               ? isLoading || displayWorkspaces.length > 0 && timelines.length === 0
                 ? 'Finding recent Codex tasks…' : 'No recent Codex tasks are available.'
@@ -296,12 +322,7 @@ export function MachineActivityPage() {
         </div> : isLoading && workspaces.length === 0 ? (
           <div className="dashboard-empty"><span className="loading-orbit"><Route size={22} /></span>Reading active work…</div>
         ) : displayWorkspaces.length === 0 ? (
-          <div className="dashboard-empty machine-activity-empty">
-            <Clock3 size={28} />
-            <strong>No agents are working right now.</strong>
-            <span>The project overview is still available, and this page will populate automatically when a hooked task starts.</span>
-            <a href="/">Open project overview</a>
-          </div>
+          <ActivityCaptureEmpty canCheck={error === null} />
         ) : (
           <div className={`machine-activity-projects machine-activity-projects--${view === 'graph' ? 'graphs' : layout}`}>
             {displayWorkspaces.map((workspace) => {
@@ -339,6 +360,51 @@ export function MachineActivityPage() {
       </section>
     </MachinePageFrame>
   )
+}
+
+const captureMessages = {
+  Checking: ['No live activity yet', 'Checking whether Codex can send activity to CAVE.'],
+  Trusted: ['No live activity yet', 'CAVE hooks are trusted. Start work in an initialized Codex project to see it here.'],
+  ReviewRequired: ['CAVE hooks need your review', 'Open /hooks in the Codex CLI and trust the current CAVE definitions. Then start work in your project.'],
+  Disabled: ['Some CAVE hooks are disabled', 'Open /hooks in the Codex CLI to review and enable the CAVE hooks.'],
+  Missing: ['Codex did not find CAVE hooks', 'Check that the CAVE plugin is enabled in the Codex installation this viewer uses.'],
+  Unavailable: ['Could not check CAVE hooks', 'Check /hooks in the Codex CLI to see whether CAVE can capture activity.'],
+  Demo: ['No demo activity yet', 'Choose a project to see its demo activity.'],
+} as const
+
+function ActivityCaptureEmpty({ canCheck = true }: { canCheck?: boolean }) {
+  const [status, setStatus] = useState<keyof typeof captureMessages>('Checking')
+  const [attempt, setAttempt] = useState(0)
+  useEffect(() => {
+    if (!canCheck) return
+    const request = new AbortController()
+    void fetch('/api/activity/capture', { signal: request.signal, cache: 'no-store' })
+      .then(async (response) => {
+        if (!response.ok) throw new Error('Hook check failed')
+        const result = await response.json() as { status?: string }
+        if (!Object.hasOwn(captureMessages, result.status ?? '')) throw new Error('Invalid hook status')
+        if (!request.signal.aborted) setStatus(result.status as keyof typeof captureMessages)
+      })
+      .catch(() => {
+        if (!request.signal.aborted) setStatus('Unavailable')
+      })
+    return () => request.abort()
+  }, [attempt, canCheck])
+
+  const [title, detail] = canCheck ? captureMessages[status]
+    : ['Live activity is unavailable', 'Refresh Agent Flow to try again.']
+  const needsAttention = status === 'ReviewRequired' || status === 'Disabled' || status === 'Missing'
+  return <div className="dashboard-empty machine-activity-empty">
+    {needsAttention ? <CircleAlert size={26} aria-hidden="true" /> : <Clock3 size={26} aria-hidden="true" />}
+    <div className="machine-activity-capture-status" role="status"><strong>{title}</strong><span>{detail}</span></div>
+    <div className="machine-activity-capture-actions">
+      {canCheck && status !== 'Demo' && <button type="button" disabled={status === 'Checking'} onClick={() => {
+        setStatus('Checking')
+        setAttempt((previous) => previous + 1)
+      }}>Check hooks</button>}
+      <a href="/">Open project overview</a>
+    </div>
+  </div>
 }
 
 function ActivityProjectLoading({
@@ -607,5 +673,5 @@ function readMachineActivityView(): MachineActivityView {
 }
 
 function isMachineActivityView(value: string | null): value is MachineActivityView {
-  return value === 'compact' || value === 'timeline' || value === 'wall' || value === 'graph'
+  return value === 'compact' || value === 'timeline' || value === 'wall' || value === 'graph' || value === 'chats'
 }

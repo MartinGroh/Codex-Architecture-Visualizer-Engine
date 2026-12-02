@@ -368,7 +368,7 @@ const captureMessages = {
   ReviewRequired: ['CAVE hooks need your review', 'Open /hooks in the Codex CLI and trust the current CAVE definitions. Then start work in your project.'],
   Disabled: ['Some CAVE hooks are disabled', 'Open /hooks in the Codex CLI to review and enable the CAVE hooks.'],
   Missing: ['Codex did not find CAVE hooks', 'Check that the CAVE plugin is enabled in the Codex installation this viewer uses.'],
-  Unavailable: ['Could not check CAVE hooks', 'Check /hooks in the Codex CLI to see whether CAVE can capture activity.'],
+  Unavailable: ['Could not verify CAVE hook trust', 'Check /hooks in the Codex CLI for the current trust status.'],
   Demo: ['No demo activity yet', 'Choose a project to see its demo activity.'],
 } as const
 

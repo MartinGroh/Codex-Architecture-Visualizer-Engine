@@ -56,6 +56,26 @@ public sealed class HostSnapshotTests(WebApplicationFactory<Program> factory)
             payload.RootElement.GetProperty("viewerProtocolVersion").GetInt32());
     }
 
+    /// <summary>CPU samples are uncached counters for the host process only.</summary>
+    [Fact]
+    public async Task CpuEndpointPublishesLocalProcessCounters()
+    {
+        using var client = CreateSampleFactory().CreateClient();
+        using var firstResponse = await client.GetAsync("/api/runtime/cpu", CancellationToken.None);
+        using var secondResponse = await client.GetAsync("/api/runtime/cpu", CancellationToken.None);
+        firstResponse.EnsureSuccessStatusCode();
+        secondResponse.EnsureSuccessStatusCode();
+        using var first = JsonDocument.Parse(await firstResponse.Content.ReadAsStreamAsync(CancellationToken.None));
+        using var second = JsonDocument.Parse(await secondResponse.Content.ReadAsStreamAsync(CancellationToken.None));
+
+        Assert.True(firstResponse.Headers.CacheControl?.NoStore);
+        Assert.Equal(Environment.ProcessId, second.RootElement.GetProperty("processId").GetInt32());
+        Assert.Equal(Environment.ProcessorCount, second.RootElement.GetProperty("logicalProcessorCount").GetInt32());
+        Assert.Equal(first.RootElement.GetProperty("startedAtUtc").GetDateTime(), second.RootElement.GetProperty("startedAtUtc").GetDateTime());
+        Assert.InRange(first.RootElement.GetProperty("elapsedMs").GetDouble(), 0, second.RootElement.GetProperty("elapsedMs").GetDouble());
+        Assert.InRange(first.RootElement.GetProperty("cpuTimeMs").GetDouble(), 0, second.RootElement.GetProperty("cpuTimeMs").GetDouble());
+    }
+
     /// <summary>
     /// Verifies old task-owned supervisors reuse the retained protocol-2 surface after an update.
     /// </summary>

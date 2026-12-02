@@ -15,6 +15,10 @@ public interface ICodexTaskLocator
     /// <returns>The exact task binding, or <see langword="null"/> when none has been observed.</returns>
     Task<CodexTaskBinding?> ResolveAsync(string workspaceRoot, CancellationToken cancellationToken);
 
+    /// <summary>Discovers the latest observed task during background scans without queued delivery.</summary>
+    Task<CodexTaskBinding?> ResolveForReconciliationAsync(string workspaceRoot, CancellationToken cancellationToken) =>
+        ResolveAsync(workspaceRoot, cancellationToken);
+
     /// <summary>Resolves one observed main task independently of other tasks in the same workspace.</summary>
     Task<CodexTaskBinding?> ResolveExactAsync(string workspaceRoot, string sessionId, CancellationToken cancellationToken);
 }

@@ -10,7 +10,6 @@ namespace Cave.Application;
 public sealed class AgentTelemetryService(IAgentTelemetryStore store, IAgentTelemetrySource source,
     IAgentActivityStore activityStore, TimeProvider timeProvider)
 {
-    private static readonly ArchitectureGraph EmptyGraph = ArchitectureGraph.Create([], []);
     private static readonly TimeSpan InactiveRefreshInterval = TimeSpan.FromMinutes(5);
     private int _cursor;
     private int _activeCursor;
@@ -22,8 +21,8 @@ public sealed class AgentTelemetryService(IAgentTelemetryStore store, IAgentTele
         var targets = new Dictionary<string, Target>(StringComparer.Ordinal);
         foreach (var workspace in registrations)
         {
-            var activity = await activityStore.ReadAsync(workspace.WorkspaceRoot, EmptyGraph, cancellationToken).ConfigureAwait(false);
-            foreach (var agent in activity.Agents.Where(agent => agent.HasObservedActivity))
+            var agents = await activityStore.ReadForTelemetryAsync(workspace.WorkspaceRoot, cancellationToken).ConfigureAwait(false);
+            foreach (var agent in agents.Where(agent => agent.HasObservedActivity))
             {
                 var id = NativeId(agent.AgentId, agent.IsSubagent);
                 if (id is null) continue;

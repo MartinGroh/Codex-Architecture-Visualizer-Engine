@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using Cave.Application;
@@ -139,6 +140,7 @@ app.UseExceptionHandler();
 app.UseDefaultFiles();
 app.UseStaticFiles();
 
+var cpuSampleClock = Stopwatch.StartNew();
 app.MapHealthChecks("/health");
 app.MapGet(
     "/api/runtime",
@@ -149,6 +151,19 @@ app.MapGet(
             ? Results.Ok(new CaveRuntimeInfo(selected, CaveRuntimeContract.ViewerProtocolVersion))
             : Results.Problem("The requested CAVE viewer protocol is not supported.", statusCode: 400);
     });
+app.MapGet("/api/runtime/cpu", (HttpContext context) =>
+{
+    using var process = Process.GetCurrentProcess();
+    context.Response.Headers.CacheControl = "no-store";
+    return TypedResults.Ok(new
+    {
+        ProcessId = process.Id,
+        StartedAtUtc = process.StartTime.ToUniversalTime(),
+        ElapsedMs = cpuSampleClock.Elapsed.TotalMilliseconds,
+        CpuTimeMs = process.TotalProcessorTime.TotalMilliseconds,
+        LogicalProcessorCount = Environment.ProcessorCount,
+    });
+});
 app.MapGet(
     "/api/info",
     async (CaveInfoService info, CancellationToken cancellationToken) =>

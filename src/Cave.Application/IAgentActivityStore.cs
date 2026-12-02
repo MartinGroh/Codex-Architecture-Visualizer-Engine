@@ -19,6 +19,13 @@ public interface IAgentActivityStore
         ArchitectureGraph graph,
         CancellationToken cancellationToken);
 
+    /// <summary>Reads the agent projection used by the background telemetry collector.</summary>
+    /// <param name="workspaceRoot">The absolute workspace root.</param>
+    /// <param name="cancellationToken">Signals that the read should stop.</param>
+    /// <returns>The retained agent states and identities without graph decorations.</returns>
+    async Task<IReadOnlyList<AgentActivity>> ReadForTelemetryAsync(string workspaceRoot, CancellationToken cancellationToken) =>
+        (await ReadAsync(workspaceRoot, ArchitectureGraph.Create([], []), cancellationToken).ConfigureAwait(false)).Agents;
+
     /// <summary>
     /// Appends an explicit agent scope declaration to the shared event stream.
     /// </summary>

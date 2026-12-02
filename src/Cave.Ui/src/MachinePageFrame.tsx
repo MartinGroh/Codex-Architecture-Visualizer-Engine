@@ -2,6 +2,7 @@ import { useEffect, useState, type ReactNode } from 'react'
 import { Moon, Settings, Sun } from 'lucide-react'
 import { readCaveInfo } from './api'
 import { CaveLogoMark } from './CaveLogoMark'
+import { HostCpu } from './HostCpu'
 import { InfoPanel } from './InfoPanel'
 import type { CaveInfoSnapshot } from './types'
 import { UsageSpotlight } from './UsageSpotlight'
@@ -70,6 +71,7 @@ export function MachinePageFrame({ className, children }: MachinePageFrameProps)
         </a>
         <div className="dashboard-topbar__actions">
           <UsageSpotlight info={info} error={infoError} onOpen={() => setInfoOpen(true)} />
+          <HostCpu />
           <a
             className={`dashboard-settings-link ${window.location.pathname.startsWith('/settings') ? 'is-active' : ''}`}
             href="/settings/service-probes"

@@ -1859,6 +1859,35 @@ describe('MachineActivityPage', () => {
     expect(within(pane).getByText('Loading conversation…')).toBeTruthy()
   })
 
+  it('shows a current-work phase once when the exact action already starts with it', async () => {
+    window.history.replaceState(null, '', '/activity?view=chats&workspace=workspace-1')
+    overviewState = { ...overviewState, workspaces: [activeWorkspace] }
+    const update = structuredClone(activeUpdate)
+    const agent = update.snapshot.activity.agents[0]
+    Object.assign(agent, { publicId: 'a'.repeat(64), phase: 'Reading' })
+    vi.mocked(fetch).mockImplementation(async () => Response.json({ available: true, captured: [], chats: [] }))
+    render(<MachineActivityPage />)
+    const showAction = (lastObservedActivity: string) => act(async () => {
+      agent.lastObservedActivity = lastObservedActivity
+      feedUpdate?.(structuredClone(update))
+    })
+
+    await showAction('Reading: src/Cave.Ui/src/agentIdentity.ts')
+    const pane = await screen.findByRole('article', { name: 'Chat aaaaaaaa' })
+    expect(within(pane).getByText('Reading: src/Cave.Ui/src/agentIdentity.ts').getAttribute('title'))
+      .toBe('Last observed action · Reading: src/Cave.Ui/src/agentIdentity.ts')
+    await showAction('reading workspace evidence')
+    expect(within(pane).getByText('reading workspace evidence')).toBeTruthy()
+    await showAction('Opened the outline')
+    expect(within(pane).getByText('Reading · Opened the outline')).toBeTruthy()
+    await showAction('ReadingRoom index')
+    expect(within(pane).getByText('Reading · ReadingRoom index')).toBeTruthy()
+    agent.state = 'Completed'
+    await showAction('Reading workspace evidence')
+    expect(within(pane).getByText('Recent')).toBeTruthy()
+    expect(pane.querySelector('.chat-pane__current-work')).toBeNull()
+  })
+
   it('shows directory-only chats by exact native ID without controls for unread or unverified chats', async () => {
     window.history.replaceState(null, '', '/activity?view=chats')
     const ids = ['b7c3be27-d22a-4600-9bdd-5430eefb0ea9', '3e47c3ac-8887-4c17-b98b-0136ed3a60fd']

@@ -246,9 +246,14 @@ export const ChatPane = memo(function ChatPane({
   const receiptLabel = error ? 'Failed' : shared && uncertain && !sending ? 'Unconfirmed'
     : (sharingEnabled ? deliveryLabel : null) ?? (noReplyRoute ? 'Reply unavailable' : null)
   const phase = activity?.active ? activity.phase ?? 'Working' : null
-  const lastWork = activity?.active ? activity.lastObservedActivity : null
+  const lastWork = activity?.active ? activity.lastObservedActivity?.trim() : null
   const identity = [project, startLabel].filter(Boolean).join(' · ')
-  const currentWork = lastWork ? phase + ' · ' + lastWork : phase
+  const actionIncludesPhase = phase && lastWork
+    && lastWork.slice(0, phase.length).toLowerCase() === phase.toLowerCase()
+    && !/^[\p{L}\p{N}_]/u.test(lastWork.slice(phase.length))
+  const phasePrefix = phase && !actionIncludesPhase ? phase + ' · ' : ''
+  const currentWork = lastWork ? phasePrefix + lastWork : phase
+  const currentWorkTitle = lastWork ? phasePrefix + 'Last observed action · ' + lastWork : phase
 
   if (!activity && chat.missing) return <UnavailableDetail kind="chat" pending={false}
     onClear={onExpand ? () => onExpand(taskId) : undefined} />
@@ -266,8 +271,7 @@ export const ChatPane = memo(function ChatPane({
           {titleSuffix ? <><span>{baseTitle}</span><span>{titleSuffix}</span></> : baseTitle}
         </h2>
         <div className="chat-pane__meta">
-          {currentWork && <span className="chat-pane__current-work"
-            title={lastWork ? phase + ' · Last observed action · ' + lastWork : currentWork}>{currentWork}</span>}
+          {currentWork && <span className="chat-pane__current-work" title={currentWorkTitle ?? undefined}>{currentWork}</span>}
           <span className="chat-pane__project" title={identity}><Clock3 size={12} aria-hidden="true" /><span>{identity}</span></span>
         </div>
       </div>

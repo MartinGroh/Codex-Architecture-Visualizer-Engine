@@ -1765,6 +1765,81 @@ describe('MachineActivityPage', () => {
     expect(restored.value).toBe('Keep the Boreal draft')
   })
 
+  it('qualifies colliding chat titles without changing prompt search, drafts, or exact routes', async () => {
+    window.history.replaceState(null, '', '/activity?view=chats')
+    const atlas = { ...activeWorkspace, workspaceId: 'atlas', name: 'Atlas' }
+    const boreal = { ...activeWorkspace, workspaceId: 'boreal', name: 'Boreal' }
+    overviewState = { ...overviewState, workspaces: [atlas, boreal] }
+    const first = '12345678' + 'a'.repeat(56)
+    const second = '12345678' + 'b'.repeat(56)
+    const third = 'c'.repeat(64)
+    const unique = 'd'.repeat(64)
+    const prompt = 'Review the second task'
+    const callbacks = new Map<string, (update: LiveArchitectureSnapshot) => void>()
+    vi.mocked(connectArchitectureFeed).mockImplementation(async (update, _onError, _onConnection, id) => {
+      callbacks.set(id!, update)
+      return () => undefined
+    })
+    const snapshot = (ids: string[]) => {
+      const update = structuredClone(activeUpdate)
+      update.snapshot.activity.agents = ids.map((publicId) => ({
+        ...update.snapshot.activity.agents[0], publicId, agentId: 'session:' + publicId,
+      }))
+      update.snapshot.conversation.sharingEnabled = true
+      return update
+    }
+    const reply = (id: string) => Response.json({
+      sharing: 'Shared', status: 'Available', periodId: 'period', compose: composeState(null),
+      replies: { canQueue: true, canSteer: false },
+      agents: [{ id, parentId: null, displayName: 'Main agent', status: 'Available', messages: [{
+        id: 'prompt', kind: 'Prompt', role: 'User', text: id === unique ? 'Check the release notes' : prompt,
+        occurredAtUtc: activeWorkspace.lastActivityAtUtc, artifacts: [], isTruncated: false,
+      }] }],
+    })
+    let finishSecond!: () => void
+    const secondReady = new Promise<void>((resolve) => { finishSecond = resolve })
+    vi.mocked(fetch).mockImplementation(async (input) => {
+      const url = new URL(String(input), window.location.origin)
+      if (url.pathname.endsWith('/directory')) return Response.json({ available: true, captured: [], chats: [] })
+      const id = url.searchParams.get('task')!
+      if (id === second) await secondReady
+      return reply(id)
+    })
+    render(<MachineActivityPage />)
+    await act(async () => { callbacks.get('atlas')?.(snapshot([first, second, unique])); callbacks.get('boreal')?.(snapshot([third])) })
+    const children = () => [...screen.getByRole('region', { name: 'Captured Codex chats' }).children]
+    const firstPane = await screen.findByRole('article', { name: prompt + ' · Atlas' })
+    const startingOrder = children()
+    const draft = await within(firstPane).findByRole<HTMLInputElement>('textbox')
+    fireEvent.change(draft, { target: { value: 'Keep the Atlas draft' } })
+    draft.focus()
+    await act(async () => finishSecond())
+
+    const labels = [
+      prompt + ' · Chat 12345678…aaaa', prompt + ' · Chat 12345678…bbbb', prompt + ' · Boreal',
+    ]
+    expect(children()).toEqual(startingOrder)
+    expect(document.activeElement).toBe(draft)
+    expect(draft.value).toBe('Keep the Atlas draft')
+    for (const label of labels) {
+      const pane = screen.getByRole('article', { name: label })
+      expect(within(pane).getByRole('button', { name: 'Expand ' + label })).toBeTruthy()
+      expect(within(pane).getByRole('textbox', { name: 'Reply to ' + label })).toBeTruthy()
+      expect(within(pane).getByRole('button', { name: 'Queue reply to ' + label })).toBeTruthy()
+    }
+    expect(screen.getByRole('article', { name: 'Check the release notes' })).toBeTruthy()
+    const search = screen.getByRole('searchbox', { name: 'Find chats' })
+    fireEvent.change(search, { target: { value: prompt } })
+    expect(screen.getAllByRole('article')).toHaveLength(3)
+    const chooser = screen.getByRole('combobox', { name: 'Chat pane' })
+    expect(within(chooser).getAllByRole('option').map((option) => option.textContent)).toEqual(labels)
+    fireEvent.change(search, { target: { value: '12345678…bbbb' } })
+    expect(screen.getAllByRole('article')).toEqual([screen.getByRole('article', { name: labels[1] })])
+    fireEvent.click(screen.getByRole('button', { name: 'Expand ' + labels[1] }))
+    expect(new URLSearchParams(window.location.search).get('task')).toBe(second)
+    expect(new URLSearchParams(window.location.search).get('workspace')).toBe('atlas')
+  })
+
   it('finds an exact workspace declaration while native ownership and the transcript are still unavailable', async () => {
     window.history.replaceState(null, '', '/activity?view=chats')
     overviewState = { ...overviewState, workspaces: [activeWorkspace] }

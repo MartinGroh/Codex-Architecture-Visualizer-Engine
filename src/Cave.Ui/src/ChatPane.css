@@ -31,6 +31,9 @@
   overflow: hidden;
   text-overflow: ellipsis;
 }
+.chat-pane__identity .chat-pane__qualified-heading { display: flex; gap: 4px; }
+.chat-pane__qualified-heading > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.chat-pane__qualified-heading > span:last-child { flex: none; max-width: 60%; color: var(--text-soft); }
 .chat-pane__meta, .chat-pane__state {
   display: inline-flex;
   align-items: center;

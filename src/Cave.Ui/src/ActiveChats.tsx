@@ -28,6 +28,32 @@ interface ChatPlacement {
   phoneSelection: string | null
 }
 
+function titleKey(text: string) {
+  return text.normalize('NFKC').replace(/\s+/g, ' ').trim().toLowerCase()
+}
+
+function titleSuffixes(tiles: readonly { key: string; title: string; project: string; route: ChatRoute }[], siblingIds: readonly string[]) {
+  const groups = new Map<string, Array<(typeof tiles)[number]>>()
+  for (const tile of tiles) {
+    const key = titleKey(tile.title)
+    const group = groups.get(key)
+    if (group) group.push(tile)
+    else groups.set(key, [tile])
+  }
+  const suffixes = new Map<string, string>()
+  for (const group of groups.values()) {
+    if (group.length < 2) continue
+    const projects = group.map((tile) => titleKey(tile.project))
+    group.forEach((tile, index) => {
+      const project = projects[index]
+      const qualifier = project && projects.indexOf(project) === projects.lastIndexOf(project)
+        ? tile.project : shortChatName(tile.route.taskId, siblingIds)
+      suffixes.set(tile.key, ' · ' + qualifier)
+    })
+  }
+  return suffixes
+}
+
 function readPlacement(): ChatPlacement {
   try {
     const saved = JSON.parse(window.sessionStorage.getItem(placementStorageKey) ?? 'null') as Partial<ChatPlacement> | null
@@ -172,9 +198,10 @@ export function ActiveChats({ sources, nowMs, workspaceId, projectName, selected
     for (const tile of tiles) observer.observe(tile)
     return () => { observing = false; observer.disconnect() }
   }, [gridIdentity])
-  const tiles = exact ? [{ route: exact, key: chatRouteKey(exact), project: projectName ?? 'Codex chat',
-    fallbackTitle: shortChatName(exact.taskId, siblingIds), declaredLabel: null, capturedPrompt: null,
-    activity: undefined, filtered: false, pendingHeading: false }] : visible.map((key) => {
+  const exactTitle = exact ? shortChatName(exact.taskId, siblingIds) : ''
+  const candidates = exact ? [{ route: exact, key: chatRouteKey(exact), project: projectName ?? 'Codex chat',
+    title: exactTitle, fallbackTitle: exactTitle, declaredLabel: null, capturedPrompt: null,
+    activity: undefined, prompt: null, pendingHeading: false }] : visible.map((key) => {
     const entry = byRoute.get(key)!
     const { route } = entry
     const { workspace, update } = entry.source
@@ -189,12 +216,19 @@ export function ActiveChats({ sources, nowMs, workspaceId, projectName, selected
     const declaredLabel = nativeLabel ?? captured?.declaredLabel ?? scopeLabel
     const capturedPrompt = captured?.sharedPromptTitle ?? null
     const fallbackTitle = shortChatName(route.taskId, siblingIds)
-    return { route, key, project: workspace.name, fallbackTitle, declaredLabel, capturedPrompt,
-      filtered: matchesChat !== null && !matchesChat(declaredLabel, heading?.title, heading?.prompt, capturedPrompt, fallbackTitle, workspace.name),
+    return { route, key, project: workspace.name, fallbackTitle, declaredLabel, capturedPrompt, prompt: heading?.prompt,
+      title: heading?.title ?? declaredLabel ?? capturedPrompt ?? fallbackTitle,
       pendingHeading: conversation.sharingEnabled && (!heading || heading.pending),
       activity: { sessionId: entry.agent.agentId.replace(/^session:/, ''), startedAtUtc: entry.agent.startedAtUtc,
         active: entry.active, phase: entry.agent.phase, lastObservedActivity: entry.agent.lastObservedActivity,
         sharingEnabled: conversation.sharingEnabled, deliveries: conversation.control.deliveries } }
+  })
+  // Keep qualifiers stable while Find or the phone picker narrows the visible set.
+  const suffixes = titleSuffixes(candidates, siblingIds)
+  const tiles = candidates.map((tile) => {
+    const titleSuffix = suffixes.get(tile.key) ?? ''
+    return { ...tile, titleSuffix, filtered: !exact && matchesChat !== null
+      && !matchesChat(tile.title, tile.declaredLabel, tile.prompt, tile.capturedPrompt, tile.fallbackTitle, tile.project, titleSuffix) }
   })
   const visibleKeys = new Set(visible)
   const observedIds = new Set(visible.map((key) => byRoute.get(key)!.agent.agentId.replace(/^session:/, '')))
@@ -286,8 +320,8 @@ export function ActiveChats({ sources, nowMs, workspaceId, projectName, selected
       projectEvidence={unresolvedProjects} onOpen={(route) => onSelect?.(route.workspaceId, route.taskId)} />
     {!exact && matchingTileCount > 1 && <select className="active-chats-picker" aria-label="Chat pane"
       value={phoneTile} onChange={(event) => selectPhoneTile(event.currentTarget.value)}>
-      {matchingTiles.map(({ key, project, declaredLabel, capturedPrompt, fallbackTitle, activity }) => <option key={key} value={key}>
-        {(activity?.sharingEnabled ? headings[key]?.title : null) ?? declaredLabel ?? capturedPrompt ?? fallbackTitle} · {project}
+      {matchingTiles.map(({ key, title, titleSuffix }) => <option key={key} value={key}>
+        {title + titleSuffix}
       </option>)}
     </select>}
     {paneKeys.length > 0 && <section ref={grid} className="active-chats" aria-label="Captured Codex chats"
@@ -301,10 +335,10 @@ export function ActiveChats({ sources, nowMs, workspaceId, projectName, selected
     {paneKeys.map((key) => {
       const tile = tileByKey.get(key)
       if (!tile) return <div key={key} className="active-chats__waiting-pane" aria-hidden="true" />
-      const { route, project, fallbackTitle, declaredLabel, capturedPrompt, filtered, pendingHeading, activity } = tile
+      const { route, project, fallbackTitle, declaredLabel, capturedPrompt, titleSuffix, filtered, pendingHeading, activity } = tile
       return <ChatPane key={key} workspaceId={route.workspaceId} taskId={route.taskId}
         draft={drafts[key] ?? ''} onDraftChange={(value) => updateDraft(key, value)}
-        project={project} fallbackTitle={fallbackTitle} declaredLabel={declaredLabel} capturedPrompt={capturedPrompt}
+        project={project} fallbackTitle={fallbackTitle} declaredLabel={declaredLabel} capturedPrompt={capturedPrompt} titleSuffix={titleSuffix}
         activity={activity} expanded={exact !== null} filtered={filtered} phoneSelected={phoneTile === key}
         pauseRecurring={!pendingHeading && (filtered || !exact && focusedTile !== key && outsideViewport.has(key))}
         onHeadingChange={exact ? undefined : onHeadingChange}

@@ -18,6 +18,7 @@ export interface ChatPaneProps {
   fallbackTitle: string
   declaredLabel?: string | null
   capturedPrompt?: string | null
+  titleSuffix?: string
   activity?: {
     sessionId: string
     startedAtUtc: string
@@ -82,7 +83,7 @@ function latestDirectSubagent(agents: readonly AgentChatAgent[], taskId: string)
 
 /** Displays one exact chat with its own history, independent draft and delivery status. */
 export const ChatPane = memo(function ChatPane({
-  workspaceId, taskId, project, fallbackTitle, declaredLabel, capturedPrompt, activity, phoneSelected,
+  workspaceId, taskId, project, fallbackTitle, declaredLabel, capturedPrompt, titleSuffix = '', activity, phoneSelected,
   draft, onDraftChange, expanded, filtered, pauseRecurring, onHeadingChange, onArrivalReady, onOpenSubagents, onExpand,
   showSharingControls = true, phoneComposer = false,
 }: ChatPaneProps) {
@@ -129,11 +130,12 @@ export const ChatPane = memo(function ChatPane({
     const transcriptTitle = firstPrompt && chatPromptHeading(firstPrompt)
     return (isGridTile ? transcriptTitle || journalTitle : journalTitle || transcriptTitle) || capturedPrompt || ''
   }, [isGridTile, firstPrompt, chat.sharedPromptTitle, capturedPrompt])
-  const chatTitle = chat.compose?.label ?? declaredLabel ?? (prompt || fallbackTitle)
+  const baseTitle = chat.compose?.label ?? declaredLabel ?? (prompt || fallbackTitle)
+  const chatTitle = baseTitle + titleSuffix
   const titlePending = chat.status === 'Loading' || chat.status === 'Reconnecting'
   useLayoutEffect(() => {
-    onHeadingChange?.(paneKey, { title: chatTitle, prompt, pending: titlePending })
-  }, [chatTitle, onHeadingChange, paneKey, prompt, titlePending])
+    onHeadingChange?.(paneKey, { title: baseTitle, prompt, pending: titlePending })
+  }, [baseTitle, onHeadingChange, paneKey, prompt, titlePending])
   useLayoutEffect(() => () => onHeadingChange?.(paneKey, null), [onHeadingChange, paneKey])
   useLayoutEffect(() => {
     if (!titlePending && headingElement.current) onArrivalReady?.(headingElement.current)
@@ -258,7 +260,11 @@ export const ChatPane = memo(function ChatPane({
     }}>
     <header className="chat-pane__header">
       <div className="chat-pane__identity">
-        <h2 ref={headingElement} id={heading} tabIndex={expanded ? -1 : undefined} title={chatTitle}>{chatTitle}</h2>
+        <h2 ref={headingElement} id={heading} tabIndex={expanded ? -1 : undefined} title={chatTitle}
+          aria-label={titleSuffix ? chatTitle : undefined}
+          className={titleSuffix ? 'chat-pane__qualified-heading' : undefined}>
+          {titleSuffix ? <><span>{baseTitle}</span><span>{titleSuffix}</span></> : baseTitle}
+        </h2>
         <div className="chat-pane__meta">
           {currentWork && <span className="chat-pane__current-work"
             title={lastWork ? phase + ' · Last observed action · ' + lastWork : currentWork}>{currentWork}</span>}

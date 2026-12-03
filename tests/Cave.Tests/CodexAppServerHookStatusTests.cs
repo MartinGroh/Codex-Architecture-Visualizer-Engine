@@ -31,6 +31,19 @@ public sealed class CodexAppServerHookStatusTests
         Assert.Equal(CaveHookStatus.Unavailable, CodexAppServerHookStatus.ReadStatus(Reply([], ["failed discovery"])));
     }
 
+    /// <summary>Standalone commands cannot be reported as the packaged Desktop backend.</summary>
+    [Theory]
+    [InlineData("OpenAI.Codex_26.1120.6357.0_x64__2p2nqsd0c76g0/app/resources/codex.exe", true)]
+    [InlineData("OpenAI.Codex_26.1120.6357.0_x64__different/app/resources/codex.exe", false)]
+    [InlineData("OpenAI.Codex_26.1120.6357.0_x64__2p2nqsd0c76g0/app/Codex.exe", false)]
+    [InlineData("../npm/codex.cmd", false)]
+    public void RecognizesOnlyThePackagedDesktopBackend(string relativePath, bool expected)
+    {
+        var windowsApps = Path.GetFullPath("WindowsApps");
+        var path = Path.GetFullPath(Path.Combine(windowsApps, relativePath));
+        Assert.Equal(expected, CodexAppServerHookStatus.IsPackagedWindowsDesktopBackend(windowsApps, path));
+    }
+
     private static JsonElement Reply(object[] hooks, string[] errors) =>
         JsonSerializer.SerializeToElement(new { result = new { data = new[] { new { hooks, errors } } } });
 }

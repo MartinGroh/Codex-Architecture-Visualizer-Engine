@@ -3,7 +3,10 @@ import { useEffect, useId, useLayoutEffect, useRef, useState, type CSSProperties
 import type { Components } from 'react-markdown'
 import type { AgentChatArtifact } from './agentChat'
 import { CodexText } from './CodexText'
+import { browserCompletionTitle } from './codexTextFormat'
 import { LongText } from './LongText'
+import { getLongTextExcerpt } from './longTextPreview'
+import { readQuestionReply, type QuestionReply } from './questionReply'
 import { renderAgentChatDiagram } from './agentChatDiagram'
 import './AgentChatContent.css'
 
@@ -24,7 +27,8 @@ const chatComponents: Components = {
 }
 
 /** Renders shared chat text and artifacts supplied by the scoped read endpoint. */
-export function AgentChatContent({ text, artifacts, artifactUrl, title = 'message', byline, truncated, openRequest }: {
+export function AgentChatContent({ text, artifacts, artifactUrl, title = 'message', byline, truncated, openRequest,
+  isUserPrompt, isProgress }: {
   text: string
   artifacts: readonly AgentChatArtifact[]
   artifactUrl: (id: string) => string
@@ -32,9 +36,18 @@ export function AgentChatContent({ text, artifacts, artifactUrl, title = 'messag
   byline?: string
   truncated?: boolean
   openRequest?: object
+  isUserPrompt?: boolean
+  isProgress?: boolean
 }) {
+  const replies = isUserPrompt ? readQuestionReply(text) : null
+  const completion = isProgress && !truncated ? browserCompletionTitle(text) : null
   return <div className="agent-chat-content">
-    {text && <LongText text={text} title={title} byline={byline} format="markdown" truncated={truncated} openRequest={openRequest}>
+    {replies ? <LongText text={replies.map(({ question, answer }) => question + '\n' + answer).join('\n\n')}
+      title="question reply" byline={byline} truncated={truncated} openRequest={openRequest}
+      preview={<QuestionReplies replies={replies} compact />}>
+      <QuestionReplies replies={replies} />
+    </LongText> : completion ? <LongText text={completion} title={title} byline={byline} openRequest={openRequest} />
+      : text && <LongText text={text} title={title} byline={byline} format="markdown" truncated={truncated} openRequest={openRequest}>
       <CodexText text={text} attributed={false} components={chatComponents} />
     </LongText>}
     {artifacts.length > 0 && <div className="agent-chat-content__artifacts">
@@ -43,6 +56,16 @@ export function AgentChatContent({ text, artifacts, artifactUrl, title = 'messag
         label={artifacts.length === 1 ? 'Shared image' : `Shared image ${index + 1}`} />)}
     </div>}
   </div>
+}
+
+function QuestionReplies({ replies, compact = false }: { replies: readonly QuestionReply[]; compact?: boolean }) {
+  const display = (text: string) => compact && text.length > 240 ? getLongTextExcerpt(text, 'plain') : text
+  return <dl className="agent-chat-question-replies">
+    {replies.map(({ question, answer }, index) => <div key={index}>
+      <dt>{display(question)}</dt>
+      <dd>{display(answer)}</dd>
+    </div>)}
+  </dl>
 }
 
 export function SharedImagePreview({ artifact, artifactUrl, label = 'Shared image', compact = false }: {

@@ -13,6 +13,7 @@ namespace Cave.Infrastructure.Codex;
 /// </summary>
 public sealed class CodexAppServerTurnRunner : ICodexTurnRunner
 {
+    private static readonly TimeSpan TurnAcknowledgementTimeout = TimeSpan.FromSeconds(20);
     private readonly IConversationStore _conversationStore;
     private readonly TimeProvider _timeProvider;
     private readonly string? _codexCommand;
@@ -52,6 +53,8 @@ public sealed class CodexAppServerTurnRunner : ICodexTurnRunner
 
         var errorTask = process.StandardError.ReadToEndAsync(cancellationToken);
         var streams = new Dictionary<string, StreamedAgentMessage>(StringComparer.Ordinal);
+        var submissionMayHaveReachedCodex = false;
+        string? turnId = null;
         try
         {
             await CodexAppServerProcess.WriteAsync(
@@ -119,6 +122,11 @@ public sealed class CodexAppServerTurnRunner : ICodexTurnRunner
                 ValidateExactTask(resume.RootElement, sessionId);
             }
 
+            // A canceled or broken write can still have sent a full request to App Server.
+            cancellationToken.ThrowIfCancellationRequested();
+            using var acknowledgement = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            acknowledgement.CancelAfter(TurnAcknowledgementTimeout);
+            submissionMayHaveReachedCodex = true;
             await CodexAppServerProcess.WriteAsync(
                 process,
                 new
@@ -132,23 +140,27 @@ public sealed class CodexAppServerTurnRunner : ICodexTurnRunner
                         input = new[] { new { type = "text", text } },
                     },
                 },
-                cancellationToken).ConfigureAwait(false);
-            string turnId;
+                acknowledgement.Token).ConfigureAwait(false);
             using (var start = await ReadResponseAsync(
                        process,
                        requestId: 4,
                        workspaceRoot,
                        sessionId,
                        streams,
-                       cancellationToken).ConfigureAwait(false))
+                       acknowledgement.Token).ConfigureAwait(false))
             {
-                ThrowIfError(start.RootElement, "Codex turn start failed");
-                turnId = start.RootElement
-                    .GetProperty("result")
-                    .GetProperty("turn")
-                    .GetProperty("id")
-                    .GetString()
-                    ?? throw new InvalidOperationException("Codex did not return a turn identifier.");
+                if (start.RootElement.TryGetProperty("error", out var error)
+                    && error.ValueKind == JsonValueKind.Object
+                    && error.TryGetProperty("code", out var errorCode)
+                    && errorCode.ValueKind == JsonValueKind.Number
+                    && !start.RootElement.TryGetProperty("result", out _))
+                {
+                    submissionMayHaveReachedCodex = false;
+                    ThrowIfError(start.RootElement, "Codex turn start failed");
+                }
+                turnId = ObjectText(ObjectProperty(ObjectProperty(start.RootElement, "result"), "turn"), "id");
+                if (string.IsNullOrWhiteSpace(turnId))
+                    throw new InvalidOperationException("Codex did not return a turn identifier.");
             }
 
             await turnStarted(turnId, cancellationToken).ConfigureAwait(false);
@@ -184,6 +196,13 @@ public sealed class CodexAppServerTurnRunner : ICodexTurnRunner
                 _activeTurns.TryRemove(key, out _);
                 Volatile.Read(ref owned.Pending)?.Reply.TrySetCanceled(CancellationToken.None);
             }
+        }
+        catch (Exception exception) when (submissionMayHaveReachedCodex
+            && exception is not AppServerTurnEndedException
+            && exception is IOException or InvalidOperationException or JsonException or KeyNotFoundException
+                or OperationCanceledException or TimeoutException or UnauthorizedAccessException)
+        {
+            throw new CodexTurnOutcomeUncertainException(turnId, exception);
         }
         finally
         {
@@ -692,7 +711,7 @@ public sealed class CodexAppServerTurnRunner : ICodexTurnRunner
                         && errorValue.ValueKind != JsonValueKind.Null
                             ? errorValue.ToString()
                             : null;
-                    throw new InvalidOperationException(
+                    throw new AppServerTurnEndedException(
                         $"Codex turn {turnId} ended with status '{status ?? "unknown"}'{(string.IsNullOrWhiteSpace(error) ? "." : $": {error}")}");
                 }
 
@@ -953,6 +972,8 @@ public sealed class CodexAppServerTurnRunner : ICodexTurnRunner
         && value == requestId
         && !root.TryGetProperty("method", out _);
 
+    private sealed class AppServerTurnEndedException(string message) : InvalidOperationException(message);
+
     private static bool IsAgentMessage(JsonElement item) =>
         item.TryGetProperty("type", out var typeValue)
         && typeValue.GetString() == "agentMessage";
@@ -964,17 +985,26 @@ public sealed class CodexAppServerTurnRunner : ICodexTurnRunner
 
     private static void ValidateExactTask(JsonElement response, string expectedSessionId)
     {
-        var result = response.GetProperty("result");
-        var thread = result.TryGetProperty("thread", out var nestedThread) ? nestedThread : result;
-        var threadId = thread.GetProperty("id").GetString();
-        var sessionId = thread.GetProperty("sessionId").GetString();
-        if (!string.Equals(threadId, expectedSessionId, StringComparison.Ordinal)
-            || !string.Equals(sessionId, expectedSessionId, StringComparison.Ordinal))
+        var result = ObjectProperty(response, "result");
+        var nested = ObjectProperty(result, "thread");
+        var thread = nested.ValueKind == JsonValueKind.Undefined ? result : nested;
+        // The native thread ID is the request target. Codex sessionId describes the
+        // session tree and is not a second thread identity or a fallback destination.
+        var threadId = ObjectText(thread, "id");
+        if (!string.Equals(threadId, expectedSessionId, StringComparison.Ordinal))
         {
             throw new CodexTaskConflictException(
-                "Codex App Server resolved a different task than the hook-bound session.");
+                (threadId is null ? "Codex could not confirm the exact hook-bound chat."
+                    : "Codex resolved a different task than the hook-bound chat.")
+                + " Open this chat in Codex and check its availability before retrying.");
         }
     }
+
+    private static JsonElement ObjectProperty(JsonElement value, string name) =>
+        value.ValueKind == JsonValueKind.Object && value.TryGetProperty(name, out var property) ? property : default;
+
+    private static string? ObjectText(JsonElement value, string name) =>
+        ObjectProperty(value, name) is { ValueKind: JsonValueKind.String } text ? text.GetString() : null;
 
     private static string ValidateEphemeralFork(JsonElement response, string expectedSessionId)
     {

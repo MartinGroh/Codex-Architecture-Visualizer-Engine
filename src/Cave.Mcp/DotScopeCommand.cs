@@ -104,10 +104,7 @@ public static class DotScopeCommand
                 [],
                 [],
                 [],
-                files)
-            {
-                BindToObservedMainTask = false,
-            };
+                files);
 
             await catalog.RegisterAsync(workspaceRoot, cancellationToken).ConfigureAwait(false);
             await activityStore.AppendScopeAsync(workspaceRoot, declaration, cancellationToken)

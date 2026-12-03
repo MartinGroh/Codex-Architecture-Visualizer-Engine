@@ -1,5 +1,6 @@
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using Cave.Application;
 using Cave.Domain;
 using Cave.Infrastructure.Files;
 
@@ -8,16 +9,20 @@ namespace Cave.Infrastructure.Conversation;
 /// <summary>
 /// Owns the durable workspace-local browser-message queue and bridge status contract.
 /// </summary>
-internal sealed class ConversationControlJournal(TimeProvider timeProvider)
+internal sealed partial class ConversationControlJournal(TimeProvider timeProvider, IConversationStore? conversations = null)
 {
     internal const string ControlDirectory = ".cave/conversation/control";
     internal const string OutboxDirectory = ".cave/conversation/control/outbox";
     private const string StatusFileName = "status.json";
     private const string QueueLockFileName = "queue.lock";
+    private static readonly StringComparer QueueRoots = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
+    private static readonly SemaphoreSlim[] QueueGates = Enumerable.Range(0, 32).Select(_ => new SemaphoreSlim(1, 1)).ToArray();
     private const string OwnerHookInstanceId = "codex-owner-hook";
     private static readonly TimeSpan DuplicateReplayWindow = TimeSpan.FromMinutes(2);
     private const int MaxProjectedDeliveries = 32;
+    private const int MaxCachedTerminalReceipts = 1024;
     private static readonly JsonSerializerOptions JsonOptions = CreateJsonOptions();
+    private readonly Dictionary<string, (long Length, DateTime LastWriteUtc)> _terminalReceipts = new(StringComparer.Ordinal);
 
     /// <summary>Reads the durable bridge state projected for the browser.</summary>
     internal static async Task<ConversationControl> ReadAsync(
@@ -64,12 +69,16 @@ internal sealed class ConversationControlJournal(TimeProvider timeProvider)
         string sessionId,
         string text,
         CancellationToken cancellationToken,
-        bool allowBehindRunning = false)
+        bool allowBehindRunning = false,
+        ActivePickupIntent? pickup = null)
     {
         var canonicalRoot = CanonicalizeRoot(workspaceRoot);
         await using var queueLock = await AcquireQueueLockAsync(canonicalRoot, cancellationToken)
             .ConfigureAwait(false);
-        var existing = await FindOpenCoreAsync(canonicalRoot, sessionId, cancellationToken, allowBehindRunning)
+        if (pickup is not null && !await PickupSharingIsCurrentAsync(canonicalRoot, pickup, cancellationToken).ConfigureAwait(false))
+            throw new CodexTaskConflictException("Conversation sharing has changed. Refresh before sending.");
+
+        var existing = await FindOpenCoreAsync(canonicalRoot, sessionId, cancellationToken, allowBehindRunning && pickup is null)
             .ConfigureAwait(false);
         if (existing is not null)
         {
@@ -112,10 +121,14 @@ internal sealed class ConversationControlJournal(TimeProvider timeProvider)
             QueuedAtUtc: now,
             UpdatedAtUtc: now,
             Error: null,
-            BridgeInstanceId: null);
+            BridgeInstanceId: null,
+            Pickup: pickup);
         var directory = GetOutboxDirectory(canonicalRoot);
         Directory.CreateDirectory(directory);
         var path = Path.Combine(directory, $"{now:yyyyMMddHHmmssfffffff}-{messageId}.json");
+        // The ticket alone cannot be redeemed. Its exact durable receipt must also exist.
+        if (pickup is not null)
+            await WritePickupTicketAsync(canonicalRoot, path, record, pickup, cancellationToken).ConfigureAwait(false);
         await WriteRecordAsync(path, record, cancellationToken).ConfigureAwait(false);
         return new DeliveryEnvelope(path, record);
     }
@@ -234,24 +247,6 @@ internal sealed class ConversationControlJournal(TimeProvider timeProvider)
         return new DeliveryEnvelope(envelope.Path, completed);
     }
 
-    /// <summary>Reports whether an owner-hook continuation is still producing its response.</summary>
-    internal static async Task<bool> IsOwnerHookDeliveryRunningAsync(
-        string workspaceRoot,
-        string sessionId,
-        CancellationToken cancellationToken)
-    {
-        var canonicalRoot = CanonicalizeRoot(workspaceRoot);
-        var statusPath = Path.Combine(canonicalRoot, ".cave", "conversation", "control", StatusFileName);
-        var status = await ReadRecordAsync<BridgeStatusRecord>(statusPath, cancellationToken)
-            .ConfigureAwait(false);
-        return status is
-        {
-            SchemaVersion: 1,
-            State: ConversationControlState.Running,
-            Owner: OwnerHookInstanceId,
-        } && string.Equals(status.SessionId, sessionId, StringComparison.Ordinal);
-    }
-
     /// <summary>
     /// Atomically claims a queued delivery so the owner Stop hook and App Server runner cannot
     /// both submit the same browser message.
@@ -272,6 +267,18 @@ internal sealed class ConversationControlJournal(TimeProvider timeProvider)
             return null;
         }
 
+        if (current.Pickup is { } pickup
+            && !await PickupSharingIsCurrentAsync(workspaceRoot, pickup, cancellationToken).ConfigureAwait(false))
+        {
+            await WriteRecordAsync(envelope.Path, current with
+            {
+                State = ConversationDeliveryState.Failed,
+                UpdatedAtUtc = timeProvider.GetUtcNow(),
+                Error = "Conversation sharing changed before Codex picked up this reply.",
+            }, cancellationToken).ConfigureAwait(false);
+            return null;
+        }
+
         var claimed = current with
         {
             TurnId = steerTurnId ?? current.TurnId,
@@ -285,7 +292,7 @@ internal sealed class ConversationControlJournal(TimeProvider timeProvider)
     }
 
     /// <summary>Reads queued deliveries and recovers work owned by an earlier bridge process.</summary>
-    internal static async Task<IReadOnlyList<DeliveryEnvelope>> ReadPendingAsync(
+    internal async Task<IReadOnlyList<DeliveryEnvelope>> ReadPendingAsync(
         string workspaceRoot,
         string bridgeInstanceId,
         CancellationToken cancellationToken)
@@ -298,13 +305,25 @@ internal sealed class ConversationControlJournal(TimeProvider timeProvider)
         }
 
         var pending = new List<DeliveryEnvelope>();
-        foreach (var path in Directory.EnumerateFiles(directory, "*.json", SearchOption.TopDirectoryOnly)
-                     .Order(StringComparer.Ordinal))
+        foreach (var file in new DirectoryInfo(directory).EnumerateFiles("*.json", SearchOption.TopDirectoryOnly)
+                     .OrderBy(file => file.Name, StringComparer.Ordinal))
         {
             cancellationToken.ThrowIfCancellationRequested();
+            if (!file.Exists) continue;
+            var path = file.FullName;
+            var stamp = (file.Length, file.LastWriteTimeUtc);
+            if (_terminalReceipts.TryGetValue(path, out var cached) && cached == stamp) continue;
+            _terminalReceipts.Remove(path);
             var record = await ReadRecordAsync<DeliveryRecord>(path, cancellationToken).ConfigureAwait(false);
             if (record is not { SchemaVersion: 1 })
             {
+                continue;
+            }
+
+            if (record is { State: ConversationDeliveryState.Running, BridgeInstanceId: ActivePickupOwner })
+            {
+                if (timeProvider.GetUtcNow() - record.UpdatedAtUtc >= ActivePickupLifetime)
+                    await ExpirePickupClaimAsync(canonicalRoot, path, cancellationToken).ConfigureAwait(false);
                 continue;
             }
 
@@ -316,6 +335,14 @@ internal sealed class ConversationControlJournal(TimeProvider timeProvider)
             {
                 pending.Add(new DeliveryEnvelope(path, record));
             }
+            else if (record.State is ConversationDeliveryState.Completed or ConversationDeliveryState.Failed)
+            {
+                // Only quiescent receipts are cached. Concurrent atomic replacement, recovery, and transient read failures are rechecked.
+                file.Refresh();
+                if (!file.Exists || stamp != (file.Length, file.LastWriteTimeUtc)) continue;
+                if (_terminalReceipts.Count == MaxCachedTerminalReceipts) _terminalReceipts.Remove(_terminalReceipts.Keys.First());
+                _terminalReceipts.Add(path, stamp);
+            }
         }
 
         return pending;
@@ -326,6 +353,33 @@ internal sealed class ConversationControlJournal(TimeProvider timeProvider)
         && record.TurnId is null
         && record.Error?.Contains("already has an active writer", StringComparison.OrdinalIgnoreCase) == true;
 
+    /// <summary>Records a wait reason for a queued delivery that has no more specific diagnostic.</summary>
+    internal async Task<bool> TrySetQueuedDiagnosticAsync(
+        DeliveryEnvelope envelope, string diagnostic, CancellationToken cancellationToken)
+    {
+        // The Stop hook and steer can claim the queue concurrently. Never write the scan's stale record back.
+        await using var queueLock = await AcquireQueueLockAsync(ResolveWorkspaceRoot(envelope.Path), cancellationToken)
+            .ConfigureAwait(false);
+        var current = await ReadRecordAsync<DeliveryRecord>(envelope.Path, cancellationToken).ConfigureAwait(false);
+        if (current is not { SchemaVersion: 1, State: ConversationDeliveryState.Queued }
+            || current.SessionId != envelope.Record.SessionId || current.MessageId != envelope.Record.MessageId)
+        {
+            return false;
+        }
+
+        // A recovered delivery can already carry a more specific exact retry reason.
+        if (string.IsNullOrWhiteSpace(current.Error))
+        {
+            await WriteRecordAsync(envelope.Path, current with
+            {
+                Error = diagnostic,
+                UpdatedAtUtc = timeProvider.GetUtcNow(),
+            }, cancellationToken).ConfigureAwait(false);
+        }
+
+        return true;
+    }
+
     /// <summary>Updates one durable delivery atomically.</summary>
     internal async Task<DeliveryEnvelope> UpdateAsync(
         DeliveryEnvelope envelope,
@@ -333,7 +387,8 @@ internal sealed class ConversationControlJournal(TimeProvider timeProvider)
         string? turnId,
         string? error,
         string? bridgeInstanceId,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool outcomeUnconfirmed = false)
     {
         var updated = envelope.Record with
         {
@@ -342,6 +397,7 @@ internal sealed class ConversationControlJournal(TimeProvider timeProvider)
             UpdatedAtUtc = timeProvider.GetUtcNow(),
             Error = error,
             BridgeInstanceId = bridgeInstanceId,
+            OutcomeUnconfirmed = outcomeUnconfirmed,
         };
         await WriteRecordAsync(envelope.Path, updated, cancellationToken).ConfigureAwait(false);
         return new DeliveryEnvelope(envelope.Path, updated);
@@ -383,14 +439,19 @@ internal sealed class ConversationControlJournal(TimeProvider timeProvider)
         await WriteRecordAsync(path, record, cancellationToken).ConfigureAwait(false);
     }
 
-    private static ConversationDelivery ToDelivery(DeliveryRecord record) => new(
-        record.MessageId,
-        record.SessionId,
-        record.TurnId,
-        record.State,
-        record.QueuedAtUtc,
-        record.UpdatedAtUtc,
-        record.Error);
+    internal static ConversationDelivery ToDelivery(DeliveryRecord record)
+    {
+        var legacyUnknown = record.State == ConversationDeliveryState.Failed
+            && string.Equals(record.Error, "The given key was not present in the dictionary.", StringComparison.Ordinal);
+        var unconfirmed = record.State == ConversationDeliveryState.Failed && (record.OutcomeUnconfirmed || legacyUnknown
+            || record.Error?.StartsWith("The previous CAVE host stopped after Codex may have accepted", StringComparison.Ordinal) == true);
+        var diagnostic = legacyUnknown
+            ? "Check the exact chat in Codex before sending this reply again."
+            : record.Error;
+        return new(record.MessageId, record.SessionId, record.TurnId, record.State, record.QueuedAtUtc, record.UpdatedAtUtc,
+            diagnostic, unconfirmed, record.BridgeInstanceId == ActivePickupOwner,
+            record.State == ConversationDeliveryState.Queued && record.Pickup is not null);
+    }
 
     private static string GetOutboxDirectory(string workspaceRoot) =>
         Path.Combine(workspaceRoot, ".cave", "conversation", "control", "outbox");
@@ -409,7 +470,33 @@ internal sealed class ConversationControlJournal(TimeProvider timeProvider)
             ?? throw new InvalidOperationException($"Cannot resolve the workspace root for '{deliveryPath}'.");
     }
 
-    private static async Task<FileStream> AcquireQueueLockAsync(
+    internal static async Task<QueueLease> AcquireQueueLockAsync(string workspaceRoot, CancellationToken cancellationToken)
+    {
+        // Native byte locks coordinate C# and Python. Unix process-scoped locks also need
+        // an in-process gate so two local requests cannot both read the same queued state.
+        var gate = QueueGates[(int)((uint)QueueRoots.GetHashCode(CanonicalizeRoot(workspaceRoot)) % QueueGates.Length)];
+        await gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            return new(await AcquireQueueFileLockAsync(workspaceRoot, cancellationToken).ConfigureAwait(false), gate);
+        }
+        catch
+        {
+            gate.Release();
+            throw;
+        }
+    }
+
+    internal sealed class QueueLease(FileStream stream, SemaphoreSlim gate) : IAsyncDisposable
+    {
+        public async ValueTask DisposeAsync()
+        {
+            try { await stream.DisposeAsync().ConfigureAwait(false); }
+            finally { gate.Release(); }
+        }
+    }
+
+    private static async Task<FileStream> AcquireQueueFileLockAsync(
         string workspaceRoot,
         CancellationToken cancellationToken)
     {
@@ -554,7 +641,9 @@ internal sealed class ConversationControlJournal(TimeProvider timeProvider)
         DateTimeOffset QueuedAtUtc,
         DateTimeOffset UpdatedAtUtc,
         string? Error,
-        string? BridgeInstanceId);
+        string? BridgeInstanceId,
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool OutcomeUnconfirmed = false,
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] ActivePickupIntent? Pickup = null);
 
     private sealed record BridgeStatusRecord(
         int SchemaVersion,

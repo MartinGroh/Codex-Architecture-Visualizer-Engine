@@ -1,5 +1,8 @@
 .chat-pane {
+  --chat-reading-width: 56rem;
+  --chat-reading-gutter: 14px;
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   grid-template-rows: auto minmax(0, 1fr) auto;
   min-width: 0;
   min-height: 0;
@@ -19,6 +22,7 @@
   border-bottom: 1px solid var(--line);
 }
 .chat-pane__identity { flex: 1; min-width: 0; }
+.chat-pane__header > :is(.chat-pane__state, button, .chat-pane__subagents) { flex: none; }
 .chat-pane__identity h2 {
   margin: 0 0 3px;
   font-size: .94rem;
@@ -27,15 +31,24 @@
   overflow: hidden;
   text-overflow: ellipsis;
 }
-.chat-pane__identity span, .chat-pane__state {
+.chat-pane__identity .chat-pane__qualified-heading { display: flex; gap: 4px; }
+.chat-pane__qualified-heading > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.chat-pane__qualified-heading > span:last-child { flex: none; max-width: 60%; color: var(--text-soft); }
+.chat-pane__meta, .chat-pane__state {
   display: inline-flex;
   align-items: center;
   gap: 5px;
   color: var(--text-soft);
   font-size: .75rem;
+  line-height: 1.2;
 }
+.chat-pane__meta { display: flex; min-width: 0; }
+.chat-pane__project { display: flex; align-items: center; gap: 4px; min-width: 0; }
+.chat-pane__project svg { flex: none; }
+.chat-pane__current-work { max-width: 66%; color: var(--teal); }
+.chat-pane__current-work, .chat-pane__project span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .chat-pane__state[data-active='true'] { color: var(--teal); }
-.chat-pane button {
+.chat-pane :is(button, .chat-pane__subagents) {
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -48,21 +61,51 @@
   color: var(--text);
   cursor: pointer;
 }
-.chat-pane button:hover:not(:disabled) { border-color: var(--violet); }
+.chat-pane :is(button, .chat-pane__subagents):hover:not(:disabled) { border-color: var(--violet); }
 .chat-pane button:disabled { opacity: .55; cursor: default; }
-.chat-pane :is(button, textarea):focus-visible { outline: 2px solid var(--violet); outline-offset: 2px; }
+.chat-pane__subagents { font-size: .75rem; white-space: nowrap; text-decoration: none; }
+.chat-pane :is(button, textarea, h2, .chat-pane__subagents):focus-visible { outline: 2px solid var(--violet); outline-offset: 2px; }
 .chat-pane__footer {
   display: grid;
   gap: 5px;
-  padding: 8px 10px;
+  justify-items: center;
+  padding: 8px var(--chat-reading-gutter);
   border-top: 1px solid var(--line);
   color: var(--text-soft);
   font-size: .76rem;
 }
-.chat-pane__footer:empty { display: none; }
-.chat-pane__footer span { overflow-wrap: anywhere; }
+.chat-pane__controls {
+  box-sizing: border-box;
+  display: grid;
+  gap: 5px;
+  width: min(100%, calc(var(--chat-reading-width) - 2 * var(--chat-reading-gutter)));
+  min-width: 0;
+}
+.chat-pane .chat-pane__receipt-trigger { display: none; }
+.chat-pane__receipts {
+  display: grid;
+  gap: 5px;
+  max-block-size: min(24dvh, 9rem);
+  overflow: auto;
+  overflow-wrap: anywhere;
+}
 .chat-pane__footer [role='alert'] { color: color-mix(in srgb, var(--coral) 55%, var(--text)); }
 .chat-pane__settings { color: var(--text-soft); }
+.chat-pane .agent-chat-feed__entries {
+  box-sizing: border-box;
+  width: min(100%, var(--chat-reading-width));
+  padding-inline: var(--chat-reading-gutter);
+}
+.chat-pane > .agent-chat-feed { position: relative; }
+/* Offering the latest update must not resize the transcript while the operator is reading it. */
+.chat-pane .agent-chat-feed__jump {
+  position: absolute;
+  inset-inline-end: var(--chat-reading-gutter);
+  inset-block-end: 8px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+}
 .chat-pane .agent-chat-message { justify-self: start; max-width: 92%; }
 .chat-pane .agent-chat-message--prompt { justify-self: end; max-width: 84%; }
 .chat-pane .agent-chat-message > header { justify-content: start; gap: 6px; }
@@ -93,7 +136,43 @@
   background: var(--surface);
 }
 .chat-pane__reply button:not(:disabled) { border-color: var(--violet); color: var(--violet); }
-@media (max-width: 620px) {
-  .chat-pane button { min-width: 44px; min-height: 44px; }
+@media (min-width: 1120px) {
+  .machine-activity-page--chats .chat-pane__header { gap: 8px; padding: 3px 8px; }
+  .machine-activity-page--chats .chat-pane__identity h2 { margin-block-end: 1px; font-size: .875rem; line-height: 1.15; }
+  .machine-activity-page--chats .chat-pane__meta { font-size: .6875rem; line-height: 1.1; }
+  .machine-activity-page--chats .chat-pane__project svg { width: 11px; height: 11px; }
+  .machine-activity-page--chats .chat-pane :is(button, .chat-pane__subagents) {
+    min-width: 28px;
+    min-height: 28px;
+    padding: 3px 6px;
+  }
+  .machine-activity-page--chats .chat-pane__footer { padding-block: 4px; }
+  .machine-activity-page--chats .chat-pane__controls { position: relative; display: flex; align-items: end; gap: 8px; }
+  .machine-activity-page--chats .chat-pane__reply { flex: 1; }
+  .machine-activity-page--chats .chat-pane__reply textarea {
+    field-sizing: content;
+    min-height: 30px;
+    max-height: 6rem;
+    padding-block: 5px;
+    resize: none;
+  }
+  .machine-activity-page--chats .chat-pane__reply button { min-width: 30px; min-height: 30px; }
+  .machine-activity-page--chats .chat-pane .chat-pane__receipt-trigger { display: inline-flex; min-height: 30px; white-space: nowrap; }
+  .machine-activity-page--chats .chat-pane__receipt-trigger[data-failed='true'] { color: color-mix(in srgb, var(--coral) 55%, var(--text)); }
+  .machine-activity-page--chats .chat-pane__receipt[data-open='false'] .chat-pane__receipts { display: none; }
+  .machine-activity-page--chats .chat-pane__receipts {
+    position: absolute;
+    z-index: 1;
+    inset-inline-start: 0;
+    inset-block-end: calc(100% + 6px);
+    width: min(100%, 24rem);
+    padding: 8px 10px;
+    border: 1px solid var(--line-strong);
+    border-radius: 8px;
+    background: var(--surface-raised);
+  }
+}
+@media (max-width: 620px), (pointer: coarse) {
+  .chat-pane :is(button, .chat-pane__subagents) { min-width: 44px; min-height: 44px; }
   .chat-pane__reply textarea { font-size: 1rem; }
 }

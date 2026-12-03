@@ -6,10 +6,12 @@ namespace Cave.Application;
 /// <param name="conversationStore">The canonical opt-in conversation store and task binding.</param>
 /// <param name="goalProvider">The read-only goal endpoint for an already identified task.</param>
 /// <param name="timeProvider">The authoritative clock for unavailable lookup results.</param>
+/// <param name="taskLocator">The current hook-backed binding in live mode. Demo supplies its binding with the synthetic overlay.</param>
 public sealed class WorkspaceConversationService(
     IConversationStore conversationStore,
     ICodexGoalProvider goalProvider,
-    TimeProvider timeProvider)
+    TimeProvider timeProvider,
+    ICodexTaskLocator? taskLocator = null)
 {
     /// <summary>Reads shared conversation and an optional main goal, rechecking privacy and task identity after lookup.</summary>
     /// <param name="workspaceRoot">The absolute root of the already selected workspace.</param>
@@ -19,7 +21,7 @@ public sealed class WorkspaceConversationService(
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(workspaceRoot);
         cancellationToken.ThrowIfCancellationRequested();
-        var conversation = await conversationStore.ReadAsync(workspaceRoot, cancellationToken)
+        var conversation = await ReadProjectionAsync(workspaceRoot, cancellationToken)
             .ConfigureAwait(false);
         if (!conversation.SharingEnabled || string.IsNullOrWhiteSpace(conversation.Control.SessionId))
         {
@@ -30,7 +32,7 @@ public sealed class WorkspaceConversationService(
         var goal = await goalProvider.GetAsync(sessionId, cancellationToken).ConfigureAwait(false);
         // A process read may outlive a privacy change or the workspace's task binding.
         // Re-read the authoritative overlay before publishing any objective, including cached results.
-        conversation = await conversationStore.ReadAsync(workspaceRoot, cancellationToken)
+        conversation = await ReadProjectionAsync(workspaceRoot, cancellationToken)
             .ConfigureAwait(false);
         if (!conversation.SharingEnabled
             || !string.Equals(conversation.Control.SessionId, sessionId, StringComparison.Ordinal))
@@ -49,5 +51,30 @@ public sealed class WorkspaceConversationService(
         }
 
         return conversation with { Goal = goal };
+    }
+
+    private async Task<ConversationOverlay> ReadProjectionAsync(string workspaceRoot, CancellationToken cancellationToken)
+    {
+        var overlay = await conversationStore.ReadAsync(workspaceRoot, cancellationToken).ConfigureAwait(false);
+        if (taskLocator is null) return overlay;
+
+        // Durable receipts describe accepted work. The current task comes from hooks even if the bridge is asleep.
+        var binding = await taskLocator.ResolveAsync(workspaceRoot, cancellationToken).ConfigureAwait(false);
+        var deliveries = overlay.Control.Deliveries;
+        if (binding is null) return overlay with { Control = ConversationControl.Unavailable with { Deliveries = deliveries } };
+
+        var current = deliveries.LastOrDefault(delivery => delivery.SessionId == binding.SessionId
+            && delivery.State == ConversationDeliveryState.Running)
+            ?? deliveries.LastOrDefault(delivery => delivery.SessionId == binding.SessionId
+                && delivery.State == ConversationDeliveryState.Queued);
+        var state = current?.State switch
+        {
+            ConversationDeliveryState.Running => ConversationControlState.Running,
+            ConversationDeliveryState.Queued => ConversationControlState.Queued,
+            _ => ConversationControlState.Ready,
+        };
+        var control = new ConversationControl(binding.SessionId, binding.TurnId,
+            state, state == ConversationControlState.Ready, deliveries, current?.Error);
+        return overlay with { Control = control };
     }
 }

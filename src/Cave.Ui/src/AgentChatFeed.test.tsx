@@ -57,3 +57,49 @@ it('removes the previous period content and previews when sharing is revoked', (
   expect(screen.queryByText('Old shared content')).toBeNull()
   expect(screen.getByText('Conversation sharing is off.')).toBeTruthy()
 })
+
+it.each([[177, 177], [400, 500]])('keeps the compact reading position across hidden and wide layouts (%d)', (offset, restored) => {
+  const reviewer = agent('Reviewer', item('a', 'Report'))
+  const view = (compactSelected?: boolean) => <AgentChatFeed agent={reviewer} chat={session} compactSelected={compactSelected} />
+  const { rerender } = render(view(true))
+  const pane = screen.getByRole('region', { name: 'Reviewer conversation and activity' })
+  Object.defineProperties(pane, { clientHeight: { value: 100 }, scrollHeight: { value: 500 } })
+  pane.scrollTop = offset
+  fireEvent.scroll(pane)
+
+  rerender(view(false))
+  rerender(view())
+  pane.scrollTop = 258
+  fireEvent.scroll(pane)
+  rerender(view(false))
+  rerender(view(true))
+  expect(pane.scrollTop).toBe(restored)
+})
+
+it('does not interpret a compact viewport resize as scrolling away from the latest message', () => {
+  const first = item('a', 'Current report')
+  const { rerender } = render(<AgentChatFeed agent={agent('Reviewer', first)} chat={session} compactSelected />)
+  const pane = screen.getByRole('region', { name: 'Reviewer conversation and activity' })
+  let height = 100
+  Object.defineProperties(pane, { clientHeight: { get: () => height }, scrollHeight: { value: 500 } })
+  pane.scrollTop = 400
+  fireEvent.scroll(pane)
+  height = 30
+  fireEvent.scroll(pane)
+  rerender(<AgentChatFeed agent={agent('Reviewer', first, item('b', 'Latest report'))} chat={session} compactSelected />)
+  expect(pane.scrollTop).toBe(500)
+  expect(screen.queryByRole('button', { name: 'Jump to latest' })).toBeNull()
+})
+
+it.each([[400, 500], [177, 177]])('carries the current compact follow preference into a wide Wall (%d)', (offset, expected) => {
+  const reviewer = agent('Reviewer', item('a', 'Current report'))
+  const { rerender } = render(<AgentChatFeed agent={reviewer} chat={session} compactSelected />)
+  const pane = screen.getByRole('region', { name: 'Reviewer conversation and activity' })
+  let height = 100
+  Object.defineProperties(pane, { clientHeight: { get: () => height }, scrollHeight: { value: 500 } })
+  pane.scrollTop = offset
+  fireEvent.scroll(pane)
+  height = 70
+  rerender(<AgentChatFeed agent={reviewer} chat={session} />)
+  expect(pane.scrollTop).toBe(expected)
+})

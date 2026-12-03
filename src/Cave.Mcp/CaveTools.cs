@@ -3,6 +3,7 @@ using System.Text.Json;
 using System.Text.Json.Serialization;
 using Cave.Application;
 using Cave.Domain;
+using Cave.Infrastructure.Activity;
 using Cave.Infrastructure.Live;
 using ModelContextProtocol.Extensions.Apps;
 using ModelContextProtocol.Protocol;
@@ -18,7 +19,8 @@ public sealed class CaveTools(
     WorkspaceGraphMonitorRegistry registry,
     IAgentActivityStore activityStore,
     IConversationStore conversationStore,
-    CaveInfoService infoService)
+    CaveInfoService infoService,
+    WorkspaceToolCaptureDemand captureDemand)
 {
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web)
     {
@@ -49,6 +51,7 @@ public sealed class CaveTools(
         CancellationToken cancellationToken)
     {
         var session = await registry.GetOrCreateAsync(workspacePath, cancellationToken).ConfigureAwait(false);
+        await captureDemand.RenewAsync(session.Monitor.WorkspaceRoot, cancellationToken).ConfigureAwait(false);
         var update = await session.Monitor.GetCurrentAsync(cancellationToken).ConfigureAwait(false);
         return CreateResult(
             new CaveToolResult(session.SubscriptionId, session.Monitor.WorkspaceRoot, update),
@@ -74,6 +77,7 @@ public sealed class CaveTools(
         CancellationToken cancellationToken)
     {
         var session = registry.GetBySubscription(subscriptionId);
+        await captureDemand.RenewAsync(session.Monitor.WorkspaceRoot, cancellationToken).ConfigureAwait(false);
         var update = await session.Monitor.WaitForUpdateAsync(
             afterVersion,
             TimeSpan.FromSeconds(18),
@@ -105,7 +109,7 @@ public sealed class CaveTools(
     [Description("Record an agent's planned, active, idle, or completed architecture scope. Exact scope evidence remains distinct from observed Codex hook activity.")]
     public async Task<CallToolResult> SetScopeAsync(
         [Description("Absolute path to the workspace or repository root.")] string workspacePath,
-        [Description("Stable id for the main agent or subagent.")] string agentId,
+        [Description("Exact current Codex thread ID for a main task, or the exact subagent ID. A standalone label records only declared scope.")] string agentId,
         [Description("Declared lifecycle state: Planned, Active, Idle, or Completed.")] AgentWorkState state,
         [Description("Concise description of what the agent is working on.")] string? summary = null,
         [Description("Agent role or type label.")] string agentType = "agent",

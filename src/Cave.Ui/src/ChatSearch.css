@@ -1,0 +1,18 @@
+.chat-search {
+  display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: 9px;
+  flex: none; width: min(100%, 30rem); min-width: 0; min-height: 44px; margin: 10px 0; padding-inline-start: 11px;
+  border: 1px solid var(--line-strong); border-radius: 8px; background: var(--surface); color: var(--text-soft);
+}
+.chat-search:focus-within { border-color: var(--violet); }
+.chat-search input {
+  min-width: 0; min-height: 44px; padding: 0; border: 0; outline: 0; background: transparent;
+  color: var(--text); font: inherit; font-size: 1rem;
+}
+.chat-search input::placeholder { color: var(--text-soft); }
+.chat-search input::-webkit-search-cancel-button { -webkit-appearance: none; }
+.chat-search button {
+  display: grid; place-items: center; min-width: 44px; min-height: 44px; padding: 0;
+  border: 0; border-radius: 7px; background: transparent; color: var(--text-soft); cursor: pointer;
+}
+.chat-search button:focus-visible { outline: 2px solid var(--violet); outline-offset: -3px; }
+@media (hover: hover) { .chat-search button:hover { background: var(--surface-subtle); } }

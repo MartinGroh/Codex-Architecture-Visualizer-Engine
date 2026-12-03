@@ -74,7 +74,7 @@ const update = (agentId: string, startedAtUtc: string): LiveArchitectureSnapshot
         nodeIds: ['project:app'],
         observedAtUtc: '2026-08-23T10:03:00Z',
       }],
-      latestInstruction: { id: 'prompt-1', observedAtUtc: startedAtUtc },
+      latestInstruction: { id: agentId.slice('session:'.length) + ':turn-1', observedAtUtc: startedAtUtc },
       unmappedPaths: [],
       error: null,
     },
@@ -151,12 +151,12 @@ Do not discard the context.`
 
   it('uses one shared duration scale and keeps prompt, architecture, edit, and phase evidence', () => {
     const timelines = buildMachineActivityTimelines([
-      { workspace: workspace('long', 1), update: update('main-long', '2026-08-23T10:00:00Z') },
-      { workspace: workspace('short', 1), update: update('main-short', '2026-08-23T10:03:00Z') },
+      { workspace: workspace('long', 1), update: update('session:main-long', '2026-08-23T10:00:00Z') },
+      { workspace: workspace('short', 1), update: update('session:main-short', '2026-08-23T10:03:00Z') },
     ], Date.parse('2026-08-23T10:05:00Z'))
 
     expect(timelines).toHaveLength(2)
-    expect(timelines[0].instructionId).toBe('prompt-1')
+    expect(timelines[0].instructionId).toBe('main-long:turn-1')
     expect(timelines[0].lanes[0].durationPercent).toBe(100)
     expect(timelines[1].lanes[0].durationPercent).toBe(40)
     expect(timelines[1].lanes[0].milestones.at(-1)?.positionPercent).toBe(100)
@@ -185,7 +185,11 @@ Do not discard the context.`
   })
 
   it('binds shared prompt and final text only to the matching instruction', () => {
-    const sharedUpdate = update('main', '2026-08-23T10:00:00Z')
+    const sharedUpdate = update('session:session-1', '2026-08-23T10:00:00Z')
+    sharedUpdate.snapshot.activity.agents[0].state = 'Idle'
+    sharedUpdate.snapshot.activity.agents[0].latestInstruction = {
+      id: 'session-1:turn-1', observedAtUtc: '2026-08-23T10:00:00Z',
+    }
     sharedUpdate.snapshot.activity.latestInstruction = {
       id: 'session-1:turn-1',
       observedAtUtc: '2026-08-23T10:00:00Z',
@@ -214,5 +218,27 @@ Do not discard the context.`
 
     expect(timeline.prompt?.text).toContain('project cards stable')
     expect(timeline.lanes[0].completionSummary?.text).toContain('full-width timeline')
+
+    sharedUpdate.snapshot.activity.agents.push({
+      ...sharedUpdate.snapshot.activity.agents[0], agentId: 'session:session-2', state: 'Active',
+      latestInstruction: null,
+    }, {
+      ...sharedUpdate.snapshot.activity.agents[0], agentId: 'session:declared', state: 'Active',
+      hasObservedActivity: false, latestInstruction: null,
+    })
+    const [multiple] = buildMachineActivityTimelines(
+      [{ workspace: workspace('shared', 2), update: sharedUpdate }],
+      Date.parse('2026-08-23T10:05:00Z'),
+    )
+    expect(multiple.prompt).toBeNull()
+    expect(multiple.lanes.find((lane) => lane.agent.agentId === 'session:session-1')).toMatchObject({
+      active: false, prompt: { text: expect.stringContaining('project cards stable') },
+      completionSummary: { text: expect.stringContaining('full-width timeline') },
+    })
+    for (const id of ['session:session-2', 'session:declared']) {
+      expect(multiple.lanes.find((lane) => lane.agent.agentId === id)).toMatchObject({
+        active: true, prompt: null, completionSummary: null,
+      })
+    }
   })
 })

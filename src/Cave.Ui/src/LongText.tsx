@@ -12,6 +12,8 @@ interface LongTextProps {
   /** Use a smaller inline budget in a dense card or timeline slot. */
   compact?: boolean
   children?: ReactNode
+  /** The same content in a compact structured form when a plain excerpt would lose its meaning. */
+  preview?: ReactNode
   className?: string
   /** A new identity asks this disclosure to open once. */
   openRequest?: object
@@ -20,10 +22,11 @@ interface LongTextProps {
 function stopParentInteraction(event: SyntheticEvent) { event.stopPropagation() }
 
 /** Keeps compact views readable while revealing the caller's canonical rendering in one reader. */
-export function LongText({ text, title, byline, format = 'plain', truncated = false, compact = false, children, className, openRequest }: LongTextProps) {
+export function LongText({ text, title, byline, format = 'plain', truncated = false, compact = false, children, preview, className, openRequest }: LongTextProps) {
   const source = text.trim()
   const isLong = exceedsReadingBudget(source, format, compact)
-  const excerpt = useMemo(() => isLong ? getLongTextExcerpt(source, format) : '', [source, format, isLong])
+  const hasPreview = preview !== undefined
+  const excerpt = useMemo(() => isLong && !hasPreview ? getLongTextExcerpt(source, format) : '', [source, format, isLong, hasPreview])
   const [{ open, consumedRequest }, setReader] = useState<{ open: boolean; consumedRequest?: object }>({ open: false })
   const opener = useRef<HTMLButtonElement>(null)
   const id = useId()
@@ -36,7 +39,7 @@ export function LongText({ text, title, byline, format = 'plain', truncated = fa
   if (!isLong) return <>{content}{notice}</>
 
   return <div className={'long-text' + (compact ? ' long-text--compact' : '') + (className ? ' ' + className : '')}>
-    {excerpt && <p className="long-text__excerpt">{excerpt}</p>}
+    {preview ?? (excerpt && <p className="long-text__excerpt">{excerpt}</p>)}
     <div className="long-text__actions">
       <button ref={opener} type="button" className="long-text__open nodrag nopan nowheel"
         aria-haspopup="dialog" aria-controls={open ? id : undefined}

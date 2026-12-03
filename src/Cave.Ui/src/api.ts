@@ -15,6 +15,8 @@ import {
 } from './semanticWorkspaceTypes'
 import { setEmbeddedHostTheme } from './theme'
 import { readAgentStatistics, type AgentStatisticsSnapshot, type StatisticsReader } from './agentStatistics'
+import { connectBrowserWorkspacePoll, readBrowserWorkspaceSnapshot, snapshotRequestTimeoutMs } from './browserWorkspaceSnapshots'
+import { readWithDeadline } from './readWithDeadline'
 
 type UpdateHandler = (update: LiveArchitectureSnapshot) => void
 type ErrorHandler = (error: Error) => void
@@ -27,7 +29,7 @@ export interface CodexHostBridge {
   sendMessage(text: string, expectedSessionId?: string): Promise<ConversationDelivery | null>
   sampleMemo(prompt: string, expectedSessionId?: string): Promise<string>
   setConversationSharing(enabled: boolean): Promise<void>
-  readInfo(): Promise<CaveInfoSnapshot>
+  readInfo(signal?: AbortSignal): Promise<CaveInfoSnapshot>
   readStatistics: StatisticsReader
   readSemanticWorkspace(): Promise<SemanticWorkspace>
   applySemanticBatch(batch: SemanticWorkspaceBatch): Promise<SemanticWorkspaceOperationResult>
@@ -43,7 +45,6 @@ export type ArchitectureFeedConnectionState =
   | { status: 'Reconnecting'; attempt: number; retryInMs: number }
 
 const reconnectDelaysMs = [500, 1_000, 2_000, 4_000, 5_000] as const
-const snapshotRequestTimeoutMs = 8_000
 const eventStreamOpenTimeoutMs = 10_000
 
 export async function connectArchitectureFeed(
@@ -53,6 +54,7 @@ export async function connectArchitectureFeed(
   browserWorkspaceId?: string,
   onHostBridge: HostBridgeHandler = () => {},
   signal?: AbortSignal,
+  browserTransport: 'events' | 'poll' = 'events',
 ): Promise<() => void> {
   onConnection({ status: 'Connecting', attempt: 0, retryInMs: null })
   if (window.parent === window) {
@@ -62,7 +64,9 @@ export async function connectArchitectureFeed(
     }
 
     onHostBridge(createBrowserHostBridge(browserWorkspaceId))
-    const stop = await connectBrowserFeed(onUpdate, onError, onConnection, browserWorkspaceId)
+    const stop = browserTransport === 'poll'
+      ? connectBrowserWorkspacePoll(browserWorkspaceId, onUpdate, onError, onConnection)
+      : await connectBrowserFeed(onUpdate, onError, onConnection, browserWorkspaceId)
     return () => {
       onHostBridge(null)
       stop()
@@ -84,8 +88,8 @@ export async function readCaveInfo(signal?: AbortSignal): Promise<CaveInfoSnapsh
   return (await response.json()) as CaveInfoSnapshot
 }
 
-export async function readWorkspaceOverview(signal?: AbortSignal): Promise<WorkspaceOverviewSnapshot> {
-  const response = await fetch('/api/workspaces', {
+export async function readWorkspaceOverview(signal?: AbortSignal, collectTelemetry = false): Promise<WorkspaceOverviewSnapshot> {
+  const response = await fetch(collectTelemetry ? '/api/workspaces?collectTelemetry=true' : '/api/workspaces', {
     headers: { Accept: 'application/json' },
     signal,
   })
@@ -97,8 +101,9 @@ export async function readWorkspaceOverview(signal?: AbortSignal): Promise<Works
 }
 
 /** Reads only the bounded device feed; this route never requests a semantic graph. */
-export async function readAgentFlowLight(workspaceId: string, signal?: AbortSignal): Promise<AgentFlowLightSnapshot> {
-  const response = await fetch(`/api/agent-flow?workspace=${encodeURIComponent(workspaceId)}`, {
+export async function readAgentFlowLight(workspaceId: string, signal?: AbortSignal, preserveActiveAncestry = false): Promise<AgentFlowLightSnapshot> {
+  const query = `workspace=${encodeURIComponent(workspaceId)}` + (preserveActiveAncestry ? '&preserveActiveAncestry=true' : '')
+  const response = await fetch('/api/agent-flow?' + query, {
     headers: { Accept: 'application/json' },
     cache: 'no-store',
     signal,
@@ -112,6 +117,7 @@ export async function readAgentFlowLight(workspaceId: string, signal?: AbortSign
     || !('schemaVersion' in snapshot) || snapshot.schemaVersion !== 1
     || !('workspaceId' in snapshot) || snapshot.workspaceId !== workspaceId
     || !('agents' in snapshot) || !Array.isArray(snapshot.agents)
+    || ('activeAncestryLimited' in snapshot && typeof snapshot.activeAncestryLimited !== 'boolean')
     || !('mainGoal' in snapshot) || typeof snapshot.mainGoal !== 'object' || snapshot.mainGoal === null) {
     throw new Error('The Agent Flow Light response is incompatible with this viewer.')
   }
@@ -168,8 +174,8 @@ export function createBrowserHostBridge(workspaceId: string): CodexHostBridge {
         throw new Error(await readProblemDetail(response, 'Conversation sharing could not be changed.'))
       }
     },
-    async readInfo() {
-      return readCaveInfo()
+    async readInfo(signal) {
+      return readCaveInfo(signal)
     },
     async readStatistics(taskId, signal) {
       return readAgentStatistics(workspaceId, taskId, signal)
@@ -287,8 +293,19 @@ async function connectBrowserFeed(
     }
   }
 
+  const clearReconnect = () => {
+    if (reconnectTimer !== null) window.clearTimeout(reconnectTimer)
+    reconnectTimer = null
+  }
+
+  const park = () => {
+    generation += 1
+    clearReconnect()
+    clearActiveAttempt()
+  }
+
   const scheduleReconnect = (reason: Error, failedGeneration: number) => {
-    if (stopped || failedGeneration !== generation) return
+    if (stopped || document.hidden || failedGeneration !== generation) return
 
     generation += 1
     clearActiveAttempt()
@@ -305,30 +322,17 @@ async function connectBrowserFeed(
   }
 
   const connectOnce = async () => {
-    if (stopped) return
+    if (stopped || document.hidden) return
 
     const attemptGeneration = ++generation
     const controller = new AbortController()
     activeController = controller
-    let requestTimedOut = false
-    const requestTimer = window.setTimeout(() => {
-      requestTimedOut = true
-      controller.abort()
-    }, snapshotRequestTimeoutMs)
 
     try {
-      const response = await fetch(`/api/snapshot?workspace=${encodedWorkspaceId}`, {
-        headers: { Accept: 'application/json' },
-        signal: controller.signal,
-      })
-      window.clearTimeout(requestTimer)
+      const { update } = await readWithDeadline(controller.signal, 'The CAVE snapshot request timed out.',
+        (signal) => readBrowserWorkspaceSnapshot(workspaceId, signal), snapshotRequestTimeoutMs)
       if (stopped || attemptGeneration !== generation) return
-      if (!response.ok) {
-        throw new Error(`Snapshot request failed with status ${response.status}.`)
-      }
-
-      const update = (await response.json()) as LiveArchitectureSnapshot
-      if (stopped || attemptGeneration !== generation) return
+      if (!update) throw new Error('CAVE returned an empty initial snapshot.')
 
       activeController = null
       onUpdate(update)
@@ -366,28 +370,31 @@ async function connectBrowserFeed(
         attemptGeneration,
       )
     } catch (reason: unknown) {
-      window.clearTimeout(requestTimer)
       if (stopped || attemptGeneration !== generation) return
       activeController = null
-      scheduleReconnect(
-        requestTimedOut
-          ? new Error('The CAVE snapshot request timed out.')
-          : toError(reason),
-        attemptGeneration,
-      )
+      scheduleReconnect(toError(reason), attemptGeneration)
     }
   }
 
+  const wakeReconnect = () => {
+    if (stopped || document.hidden || reconnectTimer === null) return
+    clearReconnect()
+    void connectOnce()
+  }
+  const onVisibilityChange = () => {
+    // A hidden tab releases its HTTP/1.1 stream slot. Resume from the authoritative snapshot.
+    if (document.hidden) park()
+    else if (!activeController && !activeEvents && reconnectTimer === null) void connectOnce()
+  }
+  window.addEventListener('online', wakeReconnect)
+  document.addEventListener('visibilitychange', onVisibilityChange)
   void connectOnce()
 
   return () => {
     stopped = true
-    generation += 1
-    clearActiveAttempt()
-    if (reconnectTimer !== null) {
-      window.clearTimeout(reconnectTimer)
-      reconnectTimer = null
-    }
+    window.removeEventListener('online', wakeReconnect)
+    document.removeEventListener('visibilitychange', onVisibilityChange)
+    park()
   }
 }
 
@@ -403,23 +410,26 @@ async function connectMcpFeed(
     { availableDisplayModes: ['inline', 'fullscreen', 'pip'] },
     { autoResize: true, strict: true },
   )
-  let stopped = false
+  const lifetime = new AbortController()
   const receiveHostContext = () => setEmbeddedHostTheme(app.getHostContext()?.theme)
   app.addEventListener('hostcontextchanged', receiveHostContext)
-  const stop = () => {
-    if (stopped) return
-    stopped = true
+  const release = () => {
+    if (lifetime.signal.aborted) return false
+    lifetime.abort()
     app.removeEventListener('hostcontextchanged', receiveHostContext)
     signal?.removeEventListener('abort', stop)
     setEmbeddedHostTheme(undefined)
     onHostBridge(null)
-    void app.close().catch(onError)
+    return true
   }
+  const stop = () => { if (release()) void app.close().catch(onError) }
+  app.onteardown = () => { release(); return {} }
 
   let initial: CaveToolResult
   try {
-    initial = await receiveInitialMcpGraph(app, onConnection, signal)
-    signal?.throwIfAborted()
+    const startup = signal ? AbortSignal.any([signal, lifetime.signal]) : lifetime.signal
+    initial = await receiveInitialMcpGraph(app, onConnection, startup)
+    startup.throwIfAborted()
   } catch (reason: unknown) {
     stop()
     onConnection({ status: 'Failed', attempt: 0, retryInMs: null })
@@ -431,7 +441,7 @@ async function connectMcpFeed(
   onHostBridge(bridge)
   onConnection({ status: 'Connected', attempt: 0, retryInMs: null })
 
-  void pollForUpdates(app, initial, onUpdate, onError, onConnection, () => stopped)
+  void pollForUpdates(app, initial, onUpdate, onError, onConnection, lifetime.signal)
   return stop
 }
 
@@ -560,8 +570,8 @@ export function createCodexHostBridge(
       if (result === null) throw new Error('CAVE returned an invalid sharing update.')
       onUpdate(result.update)
     },
-    async readInfo() {
-      const response = await app.callServerTool({ name: 'cave_get_info', arguments: {} })
+    async readInfo(signal) {
+      const response = await app.callServerTool({ name: 'cave_get_info', arguments: {} }, { signal })
       const result = readStructuredContent<CaveInfoSnapshot>(response)
       if (result === null) throw new Error('CAVE returned an invalid information payload.')
       return result
@@ -633,11 +643,17 @@ async function pollForUpdates(
   onUpdate: UpdateHandler,
   onError: ErrorHandler,
   onConnection: ConnectionHandler,
-  isStopped: () => boolean,
+  lifetime: AbortSignal,
 ): Promise<void> {
   let current = initial
   let reconnectAttempt = 0
-  while (!isStopped()) {
+  while (!lifetime.aborted) {
+    if (document.hidden) await waitForVisibleDocument(lifetime)
+    if (lifetime.aborted) return
+    const visibility = new AbortController()
+    const onVisibility = () => { if (document.hidden) visibility.abort() }
+    const signal = AbortSignal.any([lifetime, visibility.signal])
+    document.addEventListener('visibilitychange', onVisibility)
     try {
       const response = await app.callServerTool({
         name: 'cave_poll_architecture',
@@ -645,7 +661,8 @@ async function pollForUpdates(
           subscriptionId: current.subscriptionId,
           afterVersion: current.update.version,
         },
-      })
+      }, { signal })
+      signal.throwIfAborted()
       const next = readToolResult(response)
       if (next === null) {
         throw new Error('CAVE returned an invalid live update payload.')
@@ -660,36 +677,54 @@ async function pollForUpdates(
         onConnection({ status: 'Connected', attempt: 0, retryInMs: null })
       }
     } catch (reason: unknown) {
-      if (!isStopped()) {
+      if (!signal.aborted) {
         reconnectAttempt += 1
         onError(toError(reason))
         onConnection({ status: 'Reconnecting', attempt: reconnectAttempt, retryInMs: 1_500 })
         try {
-          const rehooked = await rehookMcpFeed(app, current)
-          if (isStopped()) return
+          const rehooked = await rehookMcpFeed(app, current, signal)
+          if (signal.aborted) continue
           current = rehooked
           onUpdate(rehooked.update)
           reconnectAttempt = 0
           onConnection({ status: 'Connected', attempt: 0, retryInMs: null })
         } catch (rehookReason: unknown) {
-          if (!isStopped()) {
+          if (!signal.aborted) {
             onError(toError(rehookReason))
             await new Promise((resolve) => window.setTimeout(resolve, 1_500))
           }
         }
       }
+    } finally {
+      document.removeEventListener('visibilitychange', onVisibility)
     }
   }
+}
+
+function waitForVisibleDocument(signal: AbortSignal): Promise<void> {
+  return new Promise((resolve) => {
+    const wake = () => {
+      if (document.hidden && !signal.aborted) return
+      document.removeEventListener('visibilitychange', wake)
+      signal.removeEventListener('abort', wake)
+      resolve()
+    }
+    document.addEventListener('visibilitychange', wake)
+    signal.addEventListener('abort', wake, { once: true })
+    wake()
+  })
 }
 
 export async function rehookMcpFeed(
   app: Pick<App, 'callServerTool'>,
   current: CaveToolResult,
+  signal?: AbortSignal,
 ): Promise<CaveToolResult> {
-  const response = await app.callServerTool({
+  const request = {
     name: 'cave_show_architecture',
     arguments: { workspacePath: current.workspaceRoot },
-  })
+  }
+  const response = await (signal ? app.callServerTool(request, { signal }) : app.callServerTool(request))
   const rehooked = readToolResult(response)
   if (rehooked === null) {
     throw new Error('CAVE returned an invalid subscription recovery payload.')

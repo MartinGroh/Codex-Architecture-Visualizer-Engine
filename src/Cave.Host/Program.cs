@@ -1,4 +1,7 @@
 using System.Diagnostics;
+using System.IO.Compression;
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using Cave.Application;
@@ -12,11 +15,27 @@ using Cave.Infrastructure.Live;
 using Cave.Infrastructure.Sample;
 using Cave.Infrastructure.SemanticWorkspace;
 using Cave.Infrastructure.Workspaces;
+using Microsoft.AspNetCore.ResponseCompression;
+using Microsoft.Net.Http.Headers;
 
-var builder = WebApplication.CreateBuilder(args);
+// Older MCP supervisors can launch the stable viewer from a different plugin's directory.
+var packagedWebRoot = Path.Combine(AppContext.BaseDirectory, "wwwroot");
+var hasPackagedUi = File.Exists(Path.Combine(packagedWebRoot, "index.html"));
+var builder = WebApplication.CreateBuilder(new WebApplicationOptions
+{
+    Args = args,
+    ContentRootPath = hasPackagedUi ? AppContext.BaseDirectory : null,
+    WebRootPath = hasPackagedUi ? packagedWebRoot : null,
+});
 
 builder.Services.AddProblemDetails();
 builder.Services.AddHealthChecks();
+builder.Services.AddResponseCompression(options =>
+{
+    options.MimeTypes = ["text/html", "application/json"];
+    options.Providers.Add<GzipCompressionProvider>();
+});
+builder.Services.Configure<GzipCompressionProviderOptions>(options => options.Level = CompressionLevel.Optimal);
 builder.Services.ConfigureHttpJsonOptions(options =>
 {
     var semanticOptions = SemanticWorkspaceJson.CreateOptions();
@@ -98,10 +117,12 @@ else
 
 builder.Services.AddSingleton<GitDeltaService>();
 builder.Services.AddSingleton<AgentTelemetryService>();
-builder.Services.AddHostedService<AgentTelemetryHostedService>();
+builder.Services.AddSingleton<AgentTelemetryHostedService>();
+builder.Services.AddHostedService(services => services.GetRequiredService<AgentTelemetryHostedService>());
 builder.Services.AddSingleton<CaveInfoService>();
 builder.Services.AddSingleton<WorkspaceConversationService>();
 builder.Services.AddSingleton<ArchitectureSnapshotService>();
+builder.Services.AddSingleton(services => new WorkspaceToolCaptureDemand(services.GetRequiredService<TimeProvider>(), enabled: !demoMode));
 builder.Services.AddSingleton<WorkspaceGraphMonitorFactory>();
 builder.Services.AddSingleton<IWorkspaceCatalogStore>(services => new MachineWorkspaceCatalogStore(
     builder.Configuration["Cave:WorkspaceCatalogRoot"]
@@ -114,7 +135,8 @@ builder.Services.AddSingleton(services => new WorkspaceAgentChatService(
     services.GetRequiredService<IConversationStore>(),
     services.GetRequiredService<ICodexAgentChatSource>(),
     services.GetRequiredService<TimeProvider>(),
-    demoMode ? AgentFlowSourceMode.Demo : AgentFlowSourceMode.Live));
+    demoMode ? AgentFlowSourceMode.Demo : AgentFlowSourceMode.Live,
+    demoMode ? null : services.GetRequiredService<ICodexTaskLocator>()));
 builder.Services.AddSingleton(services => new WorkspaceAgentFlowService(
     services.GetRequiredService<WorkspaceActivityService>(),
     services.GetRequiredService<WorkspaceConversationService>(),
@@ -136,25 +158,59 @@ if (!string.IsNullOrWhiteSpace(configuredRoot))
     await catalogStore.RegisterAsync(configuredRoot, CancellationToken.None);
 }
 
+var browserFiles = new StaticFileOptions
+{
+    OnPrepareResponse = context =>
+    {
+        // On .NET 10 identity and 304 responses need the same cache key as the compressed index.
+        if (context.File.Name.Equals("index.html", StringComparison.OrdinalIgnoreCase))
+        {
+            context.Context.Response.Headers.AppendCommaSeparatedValues(HeaderNames.Vary, HeaderNames.AcceptEncoding);
+        }
+    },
+};
 app.UseExceptionHandler();
+// Keep default device feeds and private chat responses outside JSON compression.
+app.UseWhen(context => !context.Request.Path.StartsWithSegments("/api") || AgentFlowEndpoints.IsBrowserProjection(context.Request),
+    branch => branch.UseResponseCompression());
 app.UseDefaultFiles();
-app.UseStaticFiles();
+app.UseStaticFiles(browserFiles);
 
 var cpuSampleClock = Stopwatch.StartNew();
 app.MapHealthChecks("/health");
 app.MapGet(
     "/api/runtime",
-    (int? viewerProtocolVersion) =>
+    IResult (int? viewerProtocolVersion, bool? activity, HttpContext context) =>
     {
         var selected = viewerProtocolVersion ?? CaveRuntimeContract.LegacyViewerProtocolVersion;
-        return selected is CaveRuntimeContract.LegacyViewerProtocolVersion or CaveRuntimeContract.ViewerProtocolVersion
-            ? Results.Ok(new CaveRuntimeInfo(selected, CaveRuntimeContract.ViewerProtocolVersion))
-            : Results.Problem("The requested CAVE viewer protocol is not supported.", statusCode: 400);
+        if (selected is not (CaveRuntimeContract.LegacyViewerProtocolVersion or CaveRuntimeContract.ViewerProtocolVersion))
+            return Results.Problem("The requested CAVE viewer protocol is not supported.", statusCode: 400);
+
+        var protocol = new CaveRuntimeInfo(selected, CaveRuntimeContract.ViewerProtocolVersion);
+        if (activity != true) return Results.Ok(protocol);
+
+        // This is an inspection of existing owners, with no catalog, graph, queue or native reads.
+        context.Response.Headers.CacheControl = "no-store";
+        var viewer = context.RequestServices.GetRequiredService<AgentTelemetryHostedService>().ReadDemandCounts();
+        var delivering = context.RequestServices.GetService<CodexConversationBridge>()?.IsDelivering == true;
+        return Results.Ok(new
+        {
+            protocol.ViewerProtocolVersion,
+            protocol.LatestViewerProtocolVersion,
+            Activity = new
+            {
+                Mode = delivering ? "ProcessingReply" : viewer.Machine || viewer.Workspaces > 0 ? "ServingViewer" : "Hibernating",
+                MachineDemand = viewer.Machine,
+                WorkspaceDemandCount = viewer.Workspaces,
+                ProcessingReply = delivering,
+            },
+        });
     });
 app.MapGet("/api/runtime/cpu", (HttpContext context) =>
 {
     using var process = Process.GetCurrentProcess();
     context.Response.Headers.CacheControl = "no-store";
+    // Reading counters does not create viewer demand or launch any sampler.
     return TypedResults.Ok(new
     {
         ProcessId = process.Id,
@@ -170,10 +226,15 @@ app.MapGet(
         TypedResults.Ok(await info.GetAsync(cancellationToken)));
 app.MapGet(
     "/api/workspaces",
-    async (WorkspaceCatalogService catalog, CancellationToken cancellationToken) =>
-        TypedResults.Ok(await catalog.GetOverviewAsync(cancellationToken)));
+    async (bool? collectTelemetry, WorkspaceCatalogService catalog, AgentTelemetryHostedService telemetry,
+        CancellationToken cancellationToken) =>
+    {
+        if (collectTelemetry == true) telemetry.Observe(null);
+        return TypedResults.Ok(await catalog.GetOverviewAsync(cancellationToken));
+    });
 app.MapGet("/api/activity/capture", async (CodexAppServerHookStatus hooks, CancellationToken cancellationToken) =>
-    TypedResults.Ok(new { Status = demoMode ? CaveHookStatus.Demo : await hooks.ReadAsync(cancellationToken) }));
+    TypedResults.Ok(demoMode ? new CaveHookCaptureStatus(CaveHookStatus.Demo, null, null)
+        : await hooks.ReadAsync(cancellationToken)));
 app.MapRecentActivity();
 app.MapAgentFlow();
 app.MapAgentFlowResources();
@@ -212,18 +273,17 @@ app.MapPost(
         string? workspace,
         ConversationSharingRequest request,
         WorkspaceCatalogService catalog,
-        WorkspaceGraphMonitorRegistry registry,
         IConversationStore conversations,
         CancellationToken cancellationToken) =>
     {
-        var resolution = await ResolveWorkspaceAsync(workspace, catalog, registry, cancellationToken);
+        var resolution = await ResolveWorkspaceAsync(workspace, catalog, cancellationToken);
         if (resolution.Error is not null)
         {
             return resolution.Error;
         }
 
         await conversations.SetSharingAsync(
-            resolution.Session!.Monitor.WorkspaceRoot,
+            resolution.Entry!.WorkspaceRoot,
             request.Enabled,
             cancellationToken);
         return Results.NoContent();
@@ -234,11 +294,10 @@ app.MapPost(
         string? workspace,
         ConversationSendRequest request,
         WorkspaceCatalogService catalog,
-        WorkspaceGraphMonitorRegistry registry,
         IConversationControl conversationControl,
         CancellationToken cancellationToken) =>
     {
-        var resolution = await ResolveWorkspaceAsync(workspace, catalog, registry, cancellationToken);
+        var resolution = await ResolveWorkspaceAsync(workspace, catalog, cancellationToken);
         if (resolution.Error is not null)
         {
             return resolution.Error;
@@ -247,7 +306,7 @@ app.MapPost(
         try
         {
             var delivery = await conversationControl.QueueAsync(
-                resolution.Session!.Monitor.WorkspaceRoot,
+                resolution.Entry!.WorkspaceRoot,
                 request.ExpectedSessionId,
                 request.Text,
                 cancellationToken);
@@ -281,11 +340,10 @@ app.MapPost(
         string? workspace,
         NodeMemoRequest request,
         WorkspaceCatalogService catalog,
-        WorkspaceGraphMonitorRegistry registry,
         IConversationControl conversationControl,
         CancellationToken cancellationToken) =>
     {
-        var resolution = await ResolveWorkspaceAsync(workspace, catalog, registry, cancellationToken);
+        var resolution = await ResolveWorkspaceAsync(workspace, catalog, cancellationToken);
         if (resolution.Error is not null)
         {
             return resolution.Error;
@@ -294,7 +352,7 @@ app.MapPost(
         try
         {
             var text = await conversationControl.RunNodeMemoAsync(
-                resolution.Session!.Monitor.WorkspaceRoot,
+                resolution.Entry!.WorkspaceRoot,
                 request.ExpectedSessionId,
                 request.Text,
                 cancellationToken);
@@ -324,15 +382,39 @@ app.MapPost(
     });
 app.MapGet(
     "/api/snapshot",
-    async (
+    async Task<IResult> (
         string? workspace,
+        bool? revalidate,
+        HttpContext context,
         WorkspaceCatalogService catalog,
         WorkspaceGraphMonitorRegistry registry,
+        AgentTelemetryHostedService telemetry,
+        WorkspaceToolCaptureDemand captureDemand,
         CancellationToken cancellationToken) =>
     {
-        var resolution = await ResolveWorkspaceAsync(workspace, catalog, registry, cancellationToken);
-        return resolution.Error
-            ?? TypedResults.Ok(await resolution.Session!.Monitor.GetCurrentAsync(cancellationToken));
+        if (revalidate == true) context.Response.Headers.CacheControl = "no-store";
+        var resolution = await ResolveWorkspaceAsync(workspace, catalog, cancellationToken);
+        if (resolution.Error is not null) return resolution.Error;
+
+        var entry = resolution.Entry!;
+        telemetry.Observe(entry.WorkspaceId);
+        var session = revalidate == true
+            ? await registry.GetRegisteredAsync(entry, cancellationToken)
+            : await registry.GetOrCreateAsync(entry.WorkspaceRoot, cancellationToken);
+        await captureDemand.RenewAsync(session.Monitor.WorkspaceRoot, cancellationToken);
+        var update = await session.Monitor.GetCurrentAsync(cancellationToken);
+        if (revalidate == true)
+        {
+            // A monitor restart can reuse a version. Hash its instance and version without disclosing the subscription identifier.
+            var identity = FormattableString.Invariant($"{session.SubscriptionId}:{update.Version}");
+            var validator = new EntityTagHeaderValue($"\"{Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(identity)))}\"", isWeak: true);
+            context.Response.GetTypedHeaders().ETag = validator;
+            if (context.Request.GetTypedHeaders().IfNoneMatch.Any(candidate => candidate.Equals(EntityTagHeaderValue.Any)
+                || candidate.Compare(validator, useStrongComparison: false)))
+                return TypedResults.StatusCode(StatusCodes.Status304NotModified);
+        }
+
+        return TypedResults.Ok(update);
     });
 
 app.MapGet(
@@ -340,14 +422,13 @@ app.MapGet(
     async (
         string? workspace,
         WorkspaceCatalogService catalog,
-        WorkspaceGraphMonitorRegistry registry,
         SemanticWorkspaceService semanticWorkspaces,
         CancellationToken cancellationToken) =>
     {
-        var resolution = await ResolveWorkspaceAsync(workspace, catalog, registry, cancellationToken);
+        var resolution = await ResolveWorkspaceAsync(workspace, catalog, cancellationToken);
         return resolution.Error
             ?? TypedResults.Ok(await semanticWorkspaces.GetAsync(
-                resolution.Session!.Monitor.WorkspaceRoot,
+                resolution.Entry!.WorkspaceRoot,
                 cancellationToken));
     });
 
@@ -357,14 +438,13 @@ app.MapPost(
         string? workspace,
         SemanticWorkspaceBatch batch,
         WorkspaceCatalogService catalog,
-        WorkspaceGraphMonitorRegistry registry,
         SemanticWorkspaceService semanticWorkspaces,
         CancellationToken cancellationToken) =>
     {
-        var resolution = await ResolveWorkspaceAsync(workspace, catalog, registry, cancellationToken);
+        var resolution = await ResolveWorkspaceAsync(workspace, catalog, cancellationToken);
         return resolution.Error
             ?? TypedResults.Ok(await semanticWorkspaces.ApplyOperationsAsync(
-                resolution.Session!.Monitor.WorkspaceRoot,
+                resolution.Entry!.WorkspaceRoot,
                 batch,
                 cancellationToken));
     });
@@ -374,14 +454,13 @@ app.MapPost(
     async (
         string? workspace,
         WorkspaceCatalogService catalog,
-        WorkspaceGraphMonitorRegistry registry,
         SemanticWorkspaceService semanticWorkspaces,
         CancellationToken cancellationToken) =>
     {
-        var resolution = await ResolveWorkspaceAsync(workspace, catalog, registry, cancellationToken);
+        var resolution = await ResolveWorkspaceAsync(workspace, catalog, cancellationToken);
         return resolution.Error
             ?? TypedResults.Ok(await semanticWorkspaces.UndoAsync(
-                resolution.Session!.Monitor.WorkspaceRoot,
+                resolution.Entry!.WorkspaceRoot,
                 browserSemanticActor,
                 cancellationToken));
     });
@@ -391,14 +470,13 @@ app.MapPost(
     async (
         string? workspace,
         WorkspaceCatalogService catalog,
-        WorkspaceGraphMonitorRegistry registry,
         SemanticWorkspaceService semanticWorkspaces,
         CancellationToken cancellationToken) =>
     {
-        var resolution = await ResolveWorkspaceAsync(workspace, catalog, registry, cancellationToken);
+        var resolution = await ResolveWorkspaceAsync(workspace, catalog, cancellationToken);
         return resolution.Error
             ?? TypedResults.Ok(await semanticWorkspaces.RedoAsync(
-                resolution.Session!.Monitor.WorkspaceRoot,
+                resolution.Entry!.WorkspaceRoot,
                 browserSemanticActor,
                 cancellationToken));
     });
@@ -408,18 +486,17 @@ app.MapGet(
     async (
         string? workspace,
         WorkspaceCatalogService catalog,
-        WorkspaceGraphMonitorRegistry registry,
         SemanticWorkspaceService semanticWorkspaces,
         CancellationToken cancellationToken) =>
     {
-        var resolution = await ResolveWorkspaceAsync(workspace, catalog, registry, cancellationToken);
+        var resolution = await ResolveWorkspaceAsync(workspace, catalog, cancellationToken);
         if (resolution.Error is not null)
         {
             return resolution.Error;
         }
 
         var semanticWorkspace = await semanticWorkspaces.GetAsync(
-            resolution.Session!.Monitor.WorkspaceRoot,
+            resolution.Entry!.WorkspaceRoot,
             cancellationToken);
         return TypedResults.Ok(SemanticWorkspaceReadModelService.GetWorkspaceSummary(semanticWorkspace));
     });
@@ -430,18 +507,17 @@ app.MapGet(
         string diagramId,
         string? workspace,
         WorkspaceCatalogService catalog,
-        WorkspaceGraphMonitorRegistry registry,
         SemanticWorkspaceService semanticWorkspaces,
         CancellationToken cancellationToken) =>
     {
-        var resolution = await ResolveWorkspaceAsync(workspace, catalog, registry, cancellationToken);
+        var resolution = await ResolveWorkspaceAsync(workspace, catalog, cancellationToken);
         if (resolution.Error is not null)
         {
             return resolution.Error;
         }
 
         var semanticWorkspace = await semanticWorkspaces.GetAsync(
-            resolution.Session!.Monitor.WorkspaceRoot,
+            resolution.Entry!.WorkspaceRoot,
             cancellationToken);
         var diagram = SemanticWorkspaceReadModelService.FindDiagram(semanticWorkspace, diagramId);
         return diagram is null
@@ -457,11 +533,10 @@ app.MapGet(
         int? depth,
         int? maximumEntities,
         WorkspaceCatalogService catalog,
-        WorkspaceGraphMonitorRegistry registry,
         SemanticWorkspaceService semanticWorkspaces,
         CancellationToken cancellationToken) =>
     {
-        var resolution = await ResolveWorkspaceAsync(workspace, catalog, registry, cancellationToken);
+        var resolution = await ResolveWorkspaceAsync(workspace, catalog, cancellationToken);
         if (resolution.Error is not null)
         {
             return resolution.Error;
@@ -473,7 +548,7 @@ app.MapGet(
         try
         {
             var semanticWorkspace = await semanticWorkspaces.GetAsync(
-                resolution.Session!.Monitor.WorkspaceRoot,
+                resolution.Entry!.WorkspaceRoot,
                 cancellationToken);
             var context = SemanticWorkspaceReadModelService.FindEntityContext(
                 semanticWorkspace,
@@ -500,18 +575,17 @@ app.MapGet(
         string? format,
         bool? includePresentation,
         WorkspaceCatalogService catalog,
-        WorkspaceGraphMonitorRegistry registry,
         SemanticWorkspaceService semanticWorkspaces,
         CancellationToken cancellationToken) =>
     {
-        var resolution = await ResolveWorkspaceAsync(workspace, catalog, registry, cancellationToken);
+        var resolution = await ResolveWorkspaceAsync(workspace, catalog, cancellationToken);
         if (resolution.Error is not null)
         {
             return resolution.Error;
         }
 
         var semanticWorkspace = await semanticWorkspaces.GetAsync(
-            resolution.Session!.Monitor.WorkspaceRoot,
+            resolution.Entry!.WorkspaceRoot,
             cancellationToken);
         var acceptedIncludePresentation = includePresentation ?? false;
         if (string.IsNullOrWhiteSpace(format)
@@ -543,26 +617,29 @@ app.MapGet(
         string? workspace,
         WorkspaceCatalogService catalog,
         WorkspaceGraphMonitorRegistry registry,
+        AgentTelemetryHostedService telemetry,
+        WorkspaceToolCaptureDemand captureDemand,
         CancellationToken cancellationToken) =>
     {
-        var resolution = await ResolveWorkspaceAsync(workspace, catalog, registry, cancellationToken);
+        var resolution = await ResolveWorkspaceAsync(workspace, catalog, cancellationToken);
         if (resolution.Error is not null)
         {
             return resolution.Error;
         }
 
-        await StreamArchitectureEventsAsync(context, resolution.Session!.Monitor, cancellationToken);
+        var entry = resolution.Entry!;
+        var session = await registry.GetOrCreateAsync(entry.WorkspaceRoot, cancellationToken);
+        await StreamArchitectureEventsAsync(context, session.Monitor, telemetry, captureDemand, entry.WorkspaceId, cancellationToken);
         return Results.Empty;
     });
 
-app.MapFallbackToFile("index.html");
+app.MapFallbackToFile("index.html", browserFiles);
 
 app.Run();
 
 static async Task<WorkspaceResolution> ResolveWorkspaceAsync(
     string? workspaceId,
     WorkspaceCatalogService catalog,
-    WorkspaceGraphMonitorRegistry registry,
     CancellationToken cancellationToken)
 {
     if (string.IsNullOrWhiteSpace(workspaceId))
@@ -596,14 +673,15 @@ static async Task<WorkspaceResolution> ResolveWorkspaceAsync(
                 detail: "The registered project directory no longer exists on this machine."));
     }
 
-    return new WorkspaceResolution(
-        await registry.GetOrCreateAsync(entry.WorkspaceRoot, cancellationToken).ConfigureAwait(false),
-        null);
+    return new WorkspaceResolution(entry, null);
 }
 
 static async Task StreamArchitectureEventsAsync(
     HttpContext context,
     WorkspaceGraphMonitor monitor,
+    AgentTelemetryHostedService telemetry,
+    WorkspaceToolCaptureDemand captureDemand,
+    string workspaceId,
     CancellationToken cancellationToken)
 {
     context.Response.ContentType = "text/event-stream";
@@ -616,6 +694,8 @@ static async Task StreamArchitectureEventsAsync(
 
     while (!cancellationToken.IsCancellationRequested)
     {
+        telemetry.Observe(workspaceId);
+        await captureDemand.RenewAsync(monitor.WorkspaceRoot, cancellationToken);
         var update = await monitor.WaitForUpdateAsync(
             afterVersion,
             TimeSpan.FromSeconds(20),
@@ -642,7 +722,7 @@ static async Task StreamArchitectureEventsAsync(
 public partial class Program;
 
 internal sealed record WorkspaceResolution(
-    WorkspaceGraphSession? Session,
+    WorkspaceCatalogEntry? Entry,
     IResult? Error);
 
 internal sealed record ConversationSharingRequest(bool Enabled);

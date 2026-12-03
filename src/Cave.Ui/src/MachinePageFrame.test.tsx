@@ -48,6 +48,22 @@ describe('machine account usage refresh', () => {
     expect(readCaveInfo).toHaveBeenCalledTimes(1)
     expect(vi.getTimerCount()).toBe(0)
   })
+  it('pauses account requests while hidden and makes one fresh read when visible again', async () => {
+    const hidden = vi.spyOn(document, 'hidden', 'get').mockReturnValue(true)
+    try {
+      vi.mocked(readCaveInfo).mockResolvedValue(ready)
+      await act(async () => { render(<MachinePageFrame className="test"><div>Content</div></MachinePageFrame>) })
+      await act(async () => { await vi.advanceTimersByTimeAsync(66_500) })
+      expect(readCaveInfo).not.toHaveBeenCalled()
+      hidden.mockReturnValue(false)
+      await act(async () => {
+        document.dispatchEvent(new Event('visibilitychange'))
+        window.dispatchEvent(new Event('focus'))
+      })
+      expect(readCaveInfo).toHaveBeenCalledTimes(1)
+      expect(screen.getByText('75% left')).toBeTruthy()
+    } finally { hidden.mockRestore() }
+  })
   it('clears a transport error after a subsequent successful refresh', async () => {
     vi.mocked(readCaveInfo).mockRejectedValueOnce(new Error('Connection failed.')).mockResolvedValueOnce(ready)
     await act(async () => { render(<MachinePageFrame className="test"><div>Content</div></MachinePageFrame>) })

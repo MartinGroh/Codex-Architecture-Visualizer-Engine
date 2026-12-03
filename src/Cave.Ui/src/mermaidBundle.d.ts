@@ -1,4 +1,5 @@
 declare module 'virtual:cave-mermaid-gzip' {
-  const base64: string
+  export const rendererElementId: string
+  const base64: string | null
   export default base64
 }

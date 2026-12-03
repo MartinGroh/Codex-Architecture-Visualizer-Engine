@@ -54,43 +54,6 @@ public sealed class FileAgentActivityCacheTests
         Assert.Equal("task-b", (await store.ResolveAsync(workspace.Root, CancellationToken.None))!.SessionId);
     }
 
-    /// <summary>Background scans reuse unchanged inboxes and recheck in-place repairs within the idle budget.</summary>
-    [Fact]
-    public async Task ReconciliationReusesUnchangedInboxUntilPeriodicRefresh()
-    {
-        using var workspace = new Workspace();
-        var path = await workspace.WriteEventAsync("event.json", "task-a", Now);
-        var clock = new Clock(Now);
-        var store = new FileAgentActivityStore(clock);
-        Assert.Equal("task-a", (await store.ResolveForReconciliationAsync(workspace.Root, CancellationToken.None))!.SessionId);
-
-        var inboxWriteTime = Directory.GetLastWriteTimeUtc(workspace.Inbox);
-        await workspace.WriteEventAsync("event.json", "task-b", Now.AddSeconds(1));
-        File.SetLastWriteTimeUtc(path, Now.AddMinutes(1).UtcDateTime);
-        Directory.SetLastWriteTimeUtc(workspace.Inbox, inboxWriteTime);
-
-        clock.Now = Now.AddSeconds(1);
-        Assert.Equal("task-a", (await store.ResolveForReconciliationAsync(workspace.Root, CancellationToken.None))!.SessionId);
-        Assert.NotNull(await store.ResolveExactAsync(workspace.Root, "task-b", CancellationToken.None));
-        clock.Now = Now.AddSeconds(15);
-        Assert.Equal("task-b", (await store.ResolveForReconciliationAsync(workspace.Root, CancellationToken.None))!.SessionId);
-    }
-
-    /// <summary>Publishing a hook wakes its own inbox before the periodic metadata refresh.</summary>
-    [Fact]
-    public async Task ReconciliationDiscoversAtomicHookPublicationImmediately()
-    {
-        using var workspace = new Workspace();
-        await workspace.WriteEventAsync("event.json", "task-a", Now);
-        var staged = await workspace.WriteEventAsync("next.tmp", "task-b", Now.AddSeconds(1));
-        // Use a distinct timestamp on filesystems with coarse timestamp resolution.
-        Directory.SetLastWriteTimeUtc(workspace.Inbox, Now.UtcDateTime);
-        var store = new FileAgentActivityStore(new Clock(Now));
-        Assert.Equal("task-a", (await store.ResolveForReconciliationAsync(workspace.Root, CancellationToken.None))!.SessionId);
-        File.Move(staged, Path.Combine(workspace.Inbox, "next.json"));
-        Assert.Equal("task-b", (await store.ResolveForReconciliationAsync(workspace.Root, CancellationToken.None))!.SessionId);
-    }
-
     /// <summary>Privacy exclusion is re-evaluated when a marker arrives after its cached event.</summary>
     [Fact]
     public async Task LaterEphemeralMarkerExcludesAnAlreadyDecodedEvent()
@@ -100,11 +63,9 @@ public sealed class FileAgentActivityCacheTests
         await workspace.WriteEventAsync("second.json", "task-memo", Now.AddSeconds(1));
         var store = new FileAgentActivityStore(new Clock(Now.AddHours(1)));
         Assert.Equal("task-memo", (await store.ResolveAsync(workspace.Root, CancellationToken.None))!.SessionId);
-        Assert.Equal("task-memo", (await store.ResolveForReconciliationAsync(workspace.Root, CancellationToken.None))!.SessionId);
         Assert.Contains(await store.ReadForTelemetryAsync(workspace.Root, CancellationToken.None), agent => agent.AgentId == "session:task-memo");
         await EphemeralConversationSession.MarkAsync(workspace.Root, "task-memo", "task-main", Now.AddSeconds(2), CancellationToken.None);
         Assert.Equal("task-main", (await store.ResolveAsync(workspace.Root, CancellationToken.None))!.SessionId);
-        Assert.Equal("task-main", (await store.ResolveForReconciliationAsync(workspace.Root, CancellationToken.None))!.SessionId);
         Assert.Equal("session:task-main", Assert.Single(await store.ReadForTelemetryAsync(workspace.Root, CancellationToken.None)).AgentId);
     }
 
@@ -117,10 +78,8 @@ public sealed class FileAgentActivityCacheTests
         var clock = new Clock(Now);
         var store = new FileAgentActivityStore(clock);
         Assert.Equal(AgentWorkState.Active, Assert.Single((await store.ReadAsync(workspace.Root, EmptyGraph, CancellationToken.None)).Agents).State);
-        Assert.Equal(AgentWorkState.Active, Assert.Single(await store.ReadForTelemetryAsync(workspace.Root, CancellationToken.None)).State);
         clock.Now = Now.AddMinutes(6);
         Assert.NotEqual(AgentWorkState.Active, Assert.Single((await store.ReadAsync(workspace.Root, EmptyGraph, CancellationToken.None)).Agents).State);
-        Assert.NotEqual(AgentWorkState.Active, Assert.Single(await store.ReadForTelemetryAsync(workspace.Root, CancellationToken.None)).State);
     }
 
     /// <summary>Quiet telemetry defers full reads until a journal changes or the periodic recheck is due.</summary>
@@ -258,9 +217,8 @@ public sealed class FileAgentActivityCacheTests
         internal DateTimeOffset Now { get; set; } = now;
         /// <inheritdoc />
         public override DateTimeOffset GetUtcNow() => Now;
-        /// <inheritdoc />
+
         public override long TimestampFrequency => TimeSpan.TicksPerSecond;
-        /// <inheritdoc />
         public override long GetTimestamp() => Now.UtcTicks;
     }
 

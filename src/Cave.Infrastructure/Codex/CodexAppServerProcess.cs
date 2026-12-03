@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Text;
 using System.Text.Json;
 
 namespace Cave.Infrastructure.Codex;
@@ -8,6 +9,8 @@ namespace Cave.Infrastructure.Codex;
 /// </summary>
 internal static class CodexAppServerProcess
 {
+    private static readonly Encoding StdioEncoding = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false);
+
     /// <summary>Creates a redirected, windowless App Server process start definition.</summary>
     internal static ProcessStartInfo CreateStartInfo(string? configuredCommand)
     {
@@ -19,6 +22,11 @@ internal static class CodexAppServerProcess
             RedirectStandardInput = true,
             RedirectStandardOutput = true,
             RedirectStandardError = true,
+            // CONSTRAINT: JSON line streams use UTF-8 independently of the host console code page.
+            // A BOM on stdin would corrupt the first JSON-RPC line.
+            StandardInputEncoding = StdioEncoding,
+            StandardOutputEncoding = StdioEncoding,
+            StandardErrorEncoding = StdioEncoding,
             UseShellExecute = false,
             CreateNoWindow = true,
         };
@@ -85,23 +93,29 @@ internal static class CodexAppServerProcess
 
     private static string ResolveCodexCommand()
     {
-        var desktopCommand = Environment.GetEnvironmentVariable("CODEX_CLI_PATH");
-        if (!string.IsNullOrEmpty(desktopCommand))
-        {
-            // CONSTRAINT: Desktop supplies its own backend, which can differ from a
-            // separately installed CLI. Honor that selection and fail visibly if it
-            // is stale; switching to PATH would silently change the native protocol.
-            desktopCommand = desktopCommand.Trim();
-            if (!Path.IsPathFullyQualified(desktopCommand) || !File.Exists(desktopCommand))
-            {
-                throw new InvalidOperationException(
-                    "The Codex Desktop backend selected by CODEX_CLI_PATH is not an existing absolute executable path. "
-                    + "Relaunch CAVE from Codex Desktop or set Cave:CodexCommand explicitly.");
-            }
+        // Honor Desktop's explicit selection for the existing native integration.
+        return ResolveDesktopSelection() ?? ResolveStandaloneCommand();
+    }
 
-            return desktopCommand;
+    internal static string? ResolveDesktopSelection()
+    {
+        var desktopCommand = Environment.GetEnvironmentVariable("CODEX_CLI_PATH");
+        if (string.IsNullOrEmpty(desktopCommand)) return null;
+
+        // Switching to PATH after a stale Desktop selection would silently change the protocol.
+        desktopCommand = desktopCommand.Trim();
+        if (!Path.IsPathFullyQualified(desktopCommand) || !File.Exists(desktopCommand))
+        {
+            throw new InvalidOperationException(
+                "The Codex Desktop backend selected by CODEX_CLI_PATH is not an existing absolute executable path. "
+                + "Relaunch CAVE from Codex Desktop or set Cave:CodexCommand explicitly.");
         }
 
+        return desktopCommand;
+    }
+
+    internal static string ResolveStandaloneCommand()
+    {
         if (!OperatingSystem.IsWindows())
         {
             return "codex";

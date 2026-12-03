@@ -15,8 +15,12 @@ public sealed class AgentTelemetryService(IAgentTelemetryStore store, IAgentTele
     private int _activeCursor;
     private string? _collectionError;
 
-    /// <summary>Collects one bounded pass over exact agents already observed in registered workspaces.</summary>
-    public async Task CollectAsync(IReadOnlyList<WorkspaceCatalogEntry> registrations, CancellationToken cancellationToken)
+    /// <summary>Collects one bounded pass over exact agents already observed in the supplied workspaces.</summary>
+    /// <param name="registrations">The registered workspaces in the current collection scope.</param>
+    /// <param name="cancellationToken">Cancels the current collection.</param>
+    /// <param name="includeMachineHistory">Whether the requested scope includes retained records from all workspaces.</param>
+    public async Task CollectAsync(IReadOnlyList<WorkspaceCatalogEntry> registrations, CancellationToken cancellationToken,
+        bool includeMachineHistory = true)
     {
         var targets = new Dictionary<string, Target>(StringComparer.Ordinal);
         foreach (var workspace in registrations)
@@ -34,12 +38,16 @@ public sealed class AgentTelemetryService(IAgentTelemetryStore store, IAgentTele
         // Continue retaining finished identities across activity-journal pruning. Old tasks rotate
         // through a small background budget; active observed agents always get first priority.
         var retained = await store.ReadAsync(cancellationToken).ConfigureAwait(false);
+        var workspaceIds = registrations.Select(entry => entry.WorkspaceId).ToHashSet(StringComparer.Ordinal);
         foreach (var record in retained.Records)
         {
-            if (!targets.ContainsKey(record.ThreadId))
-                targets[record.ThreadId] = new(new(record.ThreadId, "retained", record.IsSubagent, AgentWorkState.Completed,
+            if (!targets.TryGetValue(record.ThreadId, out var target))
+            {
+                if (!includeMachineHistory && !record.WorkspaceIds.Any(workspaceIds.Contains)) continue;
+                targets[record.ThreadId] = target = new(new(record.ThreadId, "retained", record.IsSubagent, AgentWorkState.Completed,
                     null, null, true, false, record.FirstSeenAtUtc, record.ActivityAtUtc));
-            targets[record.ThreadId].WorkspaceIds.UnionWith(record.WorkspaceIds);
+            }
+            target.WorkspaceIds.UnionWith(record.WorkspaceIds);
         }
         var running = targets.Where(pair => pair.Value.Agent.State == AgentWorkState.Active)
             .OrderBy(pair => pair.Key, StringComparer.Ordinal).ToArray();

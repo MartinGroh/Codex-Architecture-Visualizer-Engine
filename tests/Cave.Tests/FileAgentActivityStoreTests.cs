@@ -11,6 +11,43 @@ namespace Cave.Tests;
 /// </summary>
 public sealed class FileAgentActivityStoreTests
 {
+    /// <summary>Retains the exact owner through a quiet heartbeat without inventing a recent tool action.</summary>
+    [Fact]
+    public async Task HookHeartbeatRefreshesOnlyTheObservedOwner()
+    {
+        var root = CreateWorkspace();
+        var now = new DateTimeOffset(2026, 12, 2, 12, 0, 0, TimeSpan.Zero);
+        try
+        {
+            var directory = Directory.CreateDirectory(FileAgentActivityStore.GetActivityDirectory(root));
+            await File.WriteAllTextAsync(Path.Combine(directory.FullName, "0001-tool.json"), JsonSerializer.Serialize(new
+            {
+                schemaVersion = 1, eventId = "tool", kind = "PostToolUse", occurredAtUtc = now.AddMinutes(-6),
+                sessionId = "exact-session", turnId = "exact-turn", workspaceRoot = root,
+                toolName = "apply_patch", paths = Array.Empty<string>(), summary = "Earlier detailed work",
+            }));
+            await File.WriteAllTextAsync(Path.Combine(directory.FullName, "0002-heartbeat.json"), JsonSerializer.Serialize(new
+            {
+                schemaVersion = 1, eventId = "heartbeat", kind = "HookHeartbeat", occurredAtUtc = now,
+                sessionId = "exact-session", turnId = "exact-turn", workspaceRoot = root, paths = Array.Empty<string>(),
+            }));
+            var store = new FileAgentActivityStore(new FixedTimeProvider(now));
+            var owner = await store.ResolveExactAsync(root, "exact-session", CancellationToken.None);
+            Assert.NotNull(owner);
+            Assert.True(owner.IsActive);
+            Assert.Equal("exact-turn", owner.TurnId);
+            Assert.Equal(now, owner.ObservedAtUtc);
+            var agent = Assert.Single((await store.ReadAsync(root, CreateGraph(), CancellationToken.None)).Agents);
+            Assert.Equal(AgentWorkState.Active, agent.State);
+            Assert.Null(agent.LastObservedActivity);
+            Assert.Null(agent.SummaryEvidence);
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
     /// <summary>
     /// Verifies that a newer temporary fork cannot replace the exact main-task binding.
     /// </summary>
@@ -146,7 +183,7 @@ public sealed class FileAgentActivityStoreTests
             await store.AppendScopeAsync(
                 workspaceRoot,
                 new AgentScopeDeclaration(
-                    "main",
+                    "session:task-1",
                     "main",
                     IsSubagent: false,
                     AgentWorkState.Active,
@@ -163,6 +200,8 @@ public sealed class FileAgentActivityStoreTests
             Assert.Equal("session:task-1", agent.AgentId);
             Assert.True(agent.HasObservedActivity);
             Assert.True(agent.HasDeclaredScope);
+            Assert.Equal("task-1:turn-1", agent.LatestInstruction?.Id);
+            Assert.Equal(observedAt, agent.UpdatedAtUtc);
             Assert.Equal("Implementing the timeline", agent.Summary);
             Assert.Contains(overlay.Nodes, node => node.AgentId == agent.AgentId
                 && node.Evidence == AgentActivityEvidenceKind.Declared);
@@ -174,11 +213,66 @@ public sealed class FileAgentActivityStoreTests
     }
 
     /// <summary>
-    /// Verifies compatibility with fresh main declarations written before scope events carried
-    /// the hook-bound session id.
+    /// Verifies that independent exact identities and old guessed scopes cannot inherit each other's lifecycle.
     /// </summary>
     [Fact]
-    public async Task LegacyMainDeclarationCoalescesWithObservedTask()
+    public async Task ExactScopesCannotReviveTerminalTasksOrAuthorizeUnobservedChats()
+    {
+        const string oldChat = "2fdce321-6c53-469a-9d41-071cafc00cb0";
+        const string newChat = "9342f414-869f-47a6-8f30-e8877da476d1";
+        const string anotherChat = "dcab733d-4a90-413d-bac7-1dbaf43e11dc";
+        var workspaceRoot = CreateWorkspace();
+        var now = new DateTimeOffset(2026, 12, 1, 10, 0, 0, TimeSpan.Zero);
+        var store = new FileAgentActivityStore(new FixedTimeProvider(now));
+        try
+        {
+            var directory = FileAgentActivityStore.GetActivityDirectory(workspaceRoot);
+            Directory.CreateDirectory(directory);
+            foreach (var (kind, offset, sessionId, summary, state) in new[]
+            {
+                ("UserPromptSubmit", -12, oldChat, "Old prompt", (string?)null),
+                ("Stop", -10, oldChat, "", null),
+                ("ScopeDeclared", -8, oldChat, "Wrongly attributed by the old version", "Active"),
+                ("UserPromptSubmit", -5, anotherChat, "Another prompt", null),
+            })
+            {
+                var stamp = now.AddSeconds(offset);
+                await File.WriteAllTextAsync(Path.Combine(directory, $"{stamp:yyyyMMddHHmmssfffffff}-{kind}.json"),
+                    JsonSerializer.Serialize(new
+                    {
+                        schemaVersion = 1, eventId = $"{kind}:{sessionId}", kind, occurredAtUtc = stamp, sessionId,
+                        turnId = "turn", isSubagent = false, workspaceRoot, paths = Array.Empty<string>(), summary, state,
+                    }));
+            }
+
+            await store.AppendScopeAsync(workspaceRoot,
+                new(newChat, "CAVE Test", false, AgentWorkState.Active, "New focus", [], [], [], []),
+                CancellationToken.None);
+            var overlay = await store.ReadAsync(workspaceRoot, CreateGraph(), CancellationToken.None);
+            Assert.Equal(3, overlay.Agents.Count);
+            var old = Assert.Single(overlay.Agents, agent => agent.AgentId == $"session:{oldChat}");
+            Assert.Equal(AgentWorkState.Idle, old.State);
+            Assert.False(old.HasDeclaredScope);
+            Assert.DoesNotContain("Wrongly", old.Summary ?? "");
+            var declared = Assert.Single(overlay.Agents, agent => agent.AgentId == $"session:{newChat}");
+            Assert.Equal("New focus", declared.Summary);
+            Assert.False(declared.HasObservedActivity);
+            Assert.Null(declared.LatestInstruction);
+            Assert.Null(await store.ResolveExactAsync(workspaceRoot, newChat, CancellationToken.None));
+            Assert.False((await store.ResolveExactAsync(workspaceRoot, oldChat, CancellationToken.None))?.IsActive);
+            Assert.True((await store.ResolveExactAsync(workspaceRoot, anotherChat, CancellationToken.None))?.IsActive);
+        }
+        finally
+        {
+            Directory.Delete(workspaceRoot, recursive: true);
+        }
+    }
+
+    /// <summary>
+    /// Verifies that an old label is not guessed to be a nearby observed task.
+    /// </summary>
+    [Fact]
+    public async Task LegacyLabelRemainsSeparateFromObservedTask()
     {
         var workspaceRoot = CreateWorkspace();
         var observedAt = new DateTimeOffset(2026, 8, 23, 20, 0, 0, TimeSpan.Zero);
@@ -257,11 +351,13 @@ public sealed class FileAgentActivityStoreTests
                 new FixedTimeProvider(observedAt.AddSeconds(3)));
             var overlay = await store.ReadAsync(workspaceRoot, CreateGraph(), CancellationToken.None);
 
-            var agent = Assert.Single(overlay.Agents);
-            Assert.Equal("session:task-1", agent.AgentId);
-            Assert.True(agent.HasObservedActivity);
-            Assert.True(agent.HasDeclaredScope);
-            Assert.Equal(AgentWorkState.Active, agent.State);
+            Assert.Equal(2, overlay.Agents.Count);
+            var observed = Assert.Single(overlay.Agents, agent => agent.HasObservedActivity);
+            Assert.Equal("session:task-1", observed.AgentId);
+            Assert.False(observed.HasDeclaredScope);
+            var declared = Assert.Single(overlay.Agents, agent => agent.HasDeclaredScope);
+            Assert.Equal("main", declared.AgentId);
+            Assert.False(declared.HasObservedActivity);
         }
         finally
         {

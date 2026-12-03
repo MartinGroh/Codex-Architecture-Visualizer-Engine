@@ -8,7 +8,7 @@ public sealed class CodeGraphPartialTypeNormalizationTests
 {
     /// <summary>Partial declarations retain every source span and all external relation evidence.</summary>
     [Fact]
-    public void PartialTypeDeclarationsMergeWithinTheirOwningProject()
+    public async Task PartialTypeDeclarationsMergeWithinTheirOwningProject()
     {
         var root = Path.Combine(Path.GetTempPath(), $"cave-partial-types-{Guid.NewGuid():N}");
         var projectRoot = Path.Combine(root, "Example");
@@ -42,7 +42,7 @@ public sealed class CodeGraphPartialTypeNormalizationTests
                 ],
             };
 
-            var graph = CodeGraphSemanticIndex.MapGraph(root, payload);
+            var graph = await CodeGraphSemanticIndex.MapGraphAsync(root, payload, CancellationToken.None);
 
             var partial = Assert.Single(graph.Nodes, node => node.QualifiedName == "Example::PartialThing");
             Assert.Equal(ArchitectureNodeKind.Class, partial.Kind);

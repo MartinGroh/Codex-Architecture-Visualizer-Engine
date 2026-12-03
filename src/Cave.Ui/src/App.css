@@ -498,17 +498,23 @@
 .detail-icon.project-visual { color: var(--project-accent); border-color: color-mix(in srgb, var(--project-accent) 30%, transparent); background: color-mix(in srgb, var(--project-accent) 10%, var(--surface)); }
 .detail-type { display: block; margin-top: 18px; color: var(--text-muted); font-size: 9px; text-transform: uppercase; letter-spacing: .1em; }
 .detail-panel h2 { margin: 6px 0 0; color: var(--text); font-size: 21px; font-weight: 590; letter-spacing: -.025em; }
+.detail-qualified-name { margin: 6px 0 0; color: var(--text-muted); }
+.detail-qualified-name, .detail-declarations code { font-size: .75rem; line-height: 1.5; overflow-wrap: anywhere; user-select: text; }
+.detail-declarations { margin-top: 16px; padding-top: 10px; border-top: 1px solid var(--line); }
+.detail-declarations h3 { margin: 0; color: var(--text-muted); font-size: .75rem; font-weight: 600; }
+.detail-declarations ul { display: grid; gap: 6px; margin: 6px 0 0; padding: 0; list-style: none; color: var(--text-soft); }
+.detail-declarations summary { width: fit-content; margin-top: 8px; color: var(--text-muted); font-size: .75rem; cursor: pointer; }
+.detail-declarations details > ul { max-block-size: 10rem; overflow-y: auto; }
+.detail-declarations :is(summary, ul):focus-visible { outline: 2px solid var(--violet); outline-offset: 2px; border-radius: 3px; }
 .detail-documentation { margin-top: 13px; padding: 12px 13px; border: 1px solid color-mix(in srgb, var(--violet) 24%, var(--line)); border-radius: 10px; background: color-mix(in srgb, var(--violet) 5%, var(--surface-subtle)); }
 .detail-documentation header { display: flex; align-items: center; gap: 6px; color: var(--violet); font-size: 8px; font-weight: 700; letter-spacing: .08em; text-transform: uppercase; }
 .detail-documentation p { margin: 7px 0 0; color: var(--text-muted); font-size: 11px; line-height: 1.55; white-space: pre-wrap; }
-.detail-documentation.is-empty { border-color: var(--line); background: var(--surface-subtle); }
-.detail-documentation.is-empty header { color: var(--text-muted); }
 .detail-empty { color: var(--text-muted); font-size: 11px; line-height: 1.6; }
 .metric-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 7px; margin: 23px 0; }
 .metric-grid div { padding: 10px; border: 1px solid var(--line); border-radius: 9px; background: var(--surface-subtle); }
 .metric-grid dt { color: var(--text-muted); font-size: 8px; text-transform: uppercase; letter-spacing: .06em; }
 .metric-grid dd { margin: 5px 0 0; color: var(--text-soft); font-size: 17px; font-weight: 570; }
-.evidence-card, .intent-placeholder { margin-top: 12px; padding: 13px; border: 1px solid var(--line); border-radius: 10px; background: var(--surface-subtle); }
+.evidence-card { margin-top: 12px; padding: 13px; border: 1px solid var(--line); border-radius: 10px; background: var(--surface-subtle); }
 .git-evidence-card { margin-top: 12px; padding: 13px; border: 1px solid color-mix(in srgb, var(--violet) 30%, var(--line)); border-radius: 10px; background: color-mix(in srgb, var(--violet) 6%, var(--surface-subtle)); }
 .git-evidence-card header { display: flex; align-items: center; gap: 6px; color: var(--violet); font-size: 8px; font-weight: 700; letter-spacing: .08em; text-transform: uppercase; }
 .git-evidence-card strong { display: block; margin-top: 10px; color: var(--text-soft); font-size: 10px; }
@@ -523,8 +529,7 @@
 .evidence-card header { display: flex; align-items: center; gap: 6px; color: var(--text-muted); font-size: 8px; text-transform: uppercase; letter-spacing: .08em; }
 .evidence-status { width: 5px; height: 5px; border-radius: 50%; background: #30a47b; }
 .evidence-card strong { display: block; margin-top: 9px; color: var(--text-soft); font-size: 10px; }
-.evidence-card p, .intent-placeholder p { margin: 5px 0 0; color: var(--text-muted); font-size: 9px; line-height: 1.5; }
-.intent-placeholder > span { color: var(--text-muted); font-size: 9px; font-weight: 600; }
+.evidence-card p { margin: 5px 0 0; color: var(--text-muted); font-size: 9px; line-height: 1.5; }
 .activity-evidence-card, .dependency-flow-card { margin-top: 12px; padding: 13px; border: 1px solid color-mix(in srgb, var(--teal) 28%, var(--line)); border-radius: 10px; background: color-mix(in srgb, var(--teal) 5%, var(--surface-subtle)); }
 .activity-evidence-card > header, .dependency-flow-card > header { display: flex; align-items: center; gap: 6px; color: var(--teal); font-size: 8px; font-weight: 750; letter-spacing: .08em; text-transform: uppercase; }
 .activity-evidence-card > p, .dependency-flow-card > p { margin: 7px 0 0; color: var(--text-muted); font-size: 8px; line-height: 1.5; }

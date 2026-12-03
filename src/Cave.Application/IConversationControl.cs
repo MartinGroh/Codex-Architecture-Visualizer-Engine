@@ -15,10 +15,6 @@ public interface ICodexTaskLocator
     /// <returns>The exact task binding, or <see langword="null"/> when none has been observed.</returns>
     Task<CodexTaskBinding?> ResolveAsync(string workspaceRoot, CancellationToken cancellationToken);
 
-    /// <summary>Discovers the latest observed task during background scans without queued delivery.</summary>
-    Task<CodexTaskBinding?> ResolveForReconciliationAsync(string workspaceRoot, CancellationToken cancellationToken) =>
-        ResolveAsync(workspaceRoot, cancellationToken);
-
     /// <summary>Resolves one observed main task independently of other tasks in the same workspace.</summary>
     Task<CodexTaskBinding?> ResolveExactAsync(string workspaceRoot, string sessionId, CancellationToken cancellationToken);
 }
@@ -28,8 +24,23 @@ public interface ICodexTaskLocator
 /// </summary>
 public interface IConversationControl
 {
+    /// <summary>Checks whether CAVE currently owns a steerable turn for the exact chat.</summary>
+    bool CanSteerChat(string workspaceRoot, string sessionId) => false;
+
+    /// <summary>Checks for a recent, exact owner turn that can claim a queued reply through its Stop hook.</summary>
+    Task<bool> HasRecentChatOwnerAsync(string workspaceRoot, string sessionId, CancellationToken cancellationToken) =>
+        Task.FromResult(false);
+
     /// <summary>Queues a message to a chat whose exact task identity was resolved from observed evidence.</summary>
     Task<ConversationDelivery> QueueChatAsync(string workspaceRoot, string sessionId, string text, CancellationToken cancellationToken);
+
+    /// <summary>Checks whether the exact active owner has reported support for opt-in reply pickup.</summary>
+    Task<bool> CanPickUpChatReplyAsync(string workspaceRoot, string sessionId, CancellationToken cancellationToken) =>
+        Task.FromResult(false);
+
+    /// <summary>Queues a reply with an invitation to the current exact owner to pick it up at a safe point.</summary>
+    Task<ConversationDelivery> QueueActivePickupAsync(string workspaceRoot, string sessionId, string text,
+        CancellationToken cancellationToken) => throw new CodexTaskConflictException("Active reply pickup is unavailable for this chat.");
 
     /// <summary>Steers the current owned turn with a fresh draft or a queued delivery.</summary>
     Task SteerChatAsync(string workspaceRoot, string sessionId, string? text, string? messageId, CancellationToken cancellationToken);
@@ -113,13 +124,27 @@ public interface ICodexTurnRunner
 /// </summary>
 /// <param name="SessionId">The exact Codex thread/session identifier.</param>
 /// <param name="TurnId">The latest observed turn identifier.</param>
-/// <param name="IsActive">Whether fresh hook evidence shows an active owner.</param>
+/// <param name="IsActive">Whether the latest observed owner event is non-terminal, even if old.</param>
 /// <param name="ObservedAtUtc">When the binding was last observed.</param>
+/// <param name="SupportsActivePickup">Whether this turn supplied a callback from a hook that supports active pickup.</param>
 public sealed record CodexTaskBinding(
     string SessionId,
     string? TurnId,
     bool IsActive,
-    DateTimeOffset ObservedAtUtc);
+    DateTimeOffset ObservedAtUtc,
+    bool SupportsActivePickup = false)
+{
+    /// <summary>The durable reason recorded when a queued reply is waiting on the exact active owner.</summary>
+    public const string ActiveOwnerWait = "Waiting for the current Codex turn to finish.";
+
+    /// <summary>Recognizes the active-owner reason in both current and previously recorded replies.</summary>
+    public static bool IsActiveOwnerWait(string? diagnostic) => diagnostic?.Trim() is ActiveOwnerWait
+        or "Waiting for the desktop-owned Codex turn to finish.";
+
+    /// <summary>Whether an exact owner was recently observed in a known turn. This is a liveness check only.</summary>
+    public bool HasRecentOwnerTurn(DateTimeOffset now) => IsActive && TurnId is { Length: > 0 }
+        && now - ObservedAtUtc <= TimeSpan.FromMinutes(5);
+}
 
 /// <summary>
 /// Raised when a browser request no longer targets the exact task bound to the workspace.
@@ -149,4 +174,22 @@ public sealed class CodexTaskWriterBusyException : InvalidOperationException
         : base(message)
     {
     }
+}
+
+/// <summary>Native submission began, but its exact outcome could not be verified.</summary>
+public sealed class CodexTurnOutcomeUncertainException : IOException
+{
+    /// <summary>Initializes an uncertainty that requires checking the chat before retrying.</summary>
+    /// <param name="turnId">The exact turn confirmed by Codex, if a confirmation arrived.</param>
+    /// <param name="cause">The transport or persistence failure after submission began.</param>
+    public CodexTurnOutcomeUncertainException(string? turnId, Exception cause)
+        : base(turnId is null
+            ? "CAVE could not confirm whether Codex accepted this reply. Open the chat in Codex and check before sending it again."
+            : "Codex accepted this reply, but CAVE could not confirm how the turn ended. Open the chat in Codex and check before sending it again.", cause)
+    {
+        TurnId = turnId;
+    }
+
+    /// <summary>The exact confirmed native turn, when available.</summary>
+    public string? TurnId { get; }
 }

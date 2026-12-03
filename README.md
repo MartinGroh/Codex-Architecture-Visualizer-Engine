@@ -89,7 +89,7 @@ pwsh ./scripts/verify.ps1
 
 Then start a new Codex task in the repository you want to inspect:
 
-1. Review and trust the installed CAVE hooks in `/hooks`.
+1. Review and trust the installed CAVE hooks in Codex Desktop under Settings → Hooks, or in the Codex CLI with `/hooks`.
 2. Run `/cave:init` (or invoke `$cave:init`) once.
 3. Run `/cave:open` whenever you want to reopen the live graph.
 
@@ -131,7 +131,7 @@ See [Security](SECURITY.md), the [privacy model](docs/wiki/Security-and-Privacy.
 
 The latest source and history assessment is recorded in [Public readiness](docs/release/PUBLIC_READINESS.md).
 
-Codex 0.157 integration checks and the supported public-chat text formats are documented in [Codex compatibility](docs/design/Codex_Compatibility.md). Changed plugin hooks require review through `/hooks` after installation.
+Changed plugin hooks require review in the Codex client you use. See the integration checks and supported public-chat text formats in [Codex compatibility](docs/design/Codex_Compatibility.md).
 
 ## Develop and verify
 
@@ -147,7 +147,7 @@ Conversation sharing controls this view. **Enable live agent chats** starts shar
 
 `GET /api/agent-flow?workspace=<catalog-id>` returns bounded agent status, stable first names, declared focus, and the opt-in shared main goal without loading a semantic graph. Download its portable JSON schema, assets, polling example, and fixed-buffer C client from `GET /api/agent-flow/resources`.
 
-Phone browsers can open `/activity/light` on the CAVE viewer for a focused view of that same feed. Choose a project on the page; `/activity` remains the fuller timeline view. The light browser page and native clients share the API rather than separate activity or goal logic.
+The viewer home opens **Follow agents** on a narrow phone screen. You can also open `/activity?view=follow` directly to see active and recent agents, choose a project, and open or reply to an eligible exact chat. **Full view** opens the complete Agent Flow interface. The separate `/activity/light` page presents the bounded Agent Flow Light feed shared with apps and devices.
 
 See the [Agent Flow Light resource pack](resources/agent-flow-light/README.md) and [STM32N6 integration notes](resources/agent-flow-light/embedded/README.md). Board transport, display wiring, and firmware verification belong to the consuming application.
 

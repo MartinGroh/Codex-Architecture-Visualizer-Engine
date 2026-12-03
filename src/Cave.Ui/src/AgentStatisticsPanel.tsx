@@ -27,7 +27,7 @@ export function AgentStatisticsPanel({ workspaceId = null, taskId = null, title 
     const lifetime = new AbortController()
     let reading = false
     const refresh = async () => {
-      if (reading || lifetime.signal.aborted) return
+      if (document.hidden || reading || lifetime.signal.aborted) return
       reading = true
       const request = new AbortController()
       const cancel = () => request.abort()
@@ -49,7 +49,8 @@ export function AgentStatisticsPanel({ workspaceId = null, taskId = null, title 
     }
     void refresh()
     const interval = window.setInterval(() => void refresh(), 30_000)
-    return () => { lifetime.abort(); window.clearInterval(interval) }
+    document.addEventListener('visibilitychange', refresh)
+    return () => { lifetime.abort(); window.clearInterval(interval); document.removeEventListener('visibilitychange', refresh) }
   }, [expanded, workspaceId, selectedTask, reader])
 
   const totals = snapshot?.totals

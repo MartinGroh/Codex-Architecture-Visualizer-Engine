@@ -1,3 +1,4 @@
+using System.IO.Compression;
 using System.Net;
 using System.Security.Cryptography;
 using System.Text;
@@ -78,6 +79,153 @@ public sealed class WorkspaceAgentFlowTests
         Assert.DoesNotContain("C:\\private", json, StringComparison.Ordinal);
         Assert.DoesNotContain("PRIVATE_CHAT_MESSAGE", json, StringComparison.Ordinal);
         Assert.DoesNotContain("raw source error", json, StringComparison.Ordinal);
+    }
+
+    /// <summary>The browser can retain an old parent chain while both portable routes keep their usual membership.</summary>
+    [Theory]
+    [InlineData(10)]
+    [InlineData(36)]
+    public async Task BrowserAncestryRetainsCrowdedActiveGrandchildWithoutChangingDefaultFeeds(int completedRoots)
+    {
+        var branch = new[]
+        {
+            ObservedNode("test-lead", null, AgentWorkState.Idle, 68),
+            ObservedNode("test-reviewer", "test-lead", AgentWorkState.Idle, 60),
+            ObservedNode("test-grandchild", "test-reviewer", AgentWorkState.Active, 1) with { LastObservedActivity = "Checked the release" },
+        };
+        using var fixture = new FlowHost(agents: [.. branch, .. NewerCompleted(completedRoots)], sharing: false);
+        using var client = fixture.Factory.CreateClient();
+        var query = "?workspace=" + fixture.WorkspaceId;
+        using var activity = JsonDocument.Parse(await client.GetStringAsync("/api/activity" + query));
+        using var portable = JsonDocument.Parse(await client.GetStringAsync("/api/agent-flow" + query));
+        using var browserResponse = await client.GetAsync("/api/agent-flow" + query + "&preserveActiveAncestry=true");
+        using var browser = JsonDocument.Parse(await browserResponse.Content.ReadAsStringAsync());
+        browserResponse.EnsureSuccessStatusCode();
+        Assert.True(browserResponse.Headers.CacheControl?.NoStore);
+        JsonElement[] Rows(JsonDocument response) => response.RootElement.GetProperty("agents").EnumerateArray().ToArray();
+        string[] Ids(JsonDocument response) => Rows(response).Select(row => row.GetProperty("agentId").GetString()!).ToArray();
+        var expectedSize = Math.Min(WorkspaceActivityService.MaximumAgents, completedRoots + branch.Length);
+        Assert.Equal(expectedSize, Ids(activity).Length);
+        Assert.Equal(expectedSize, Ids(portable).Length);
+        Assert.Equal(expectedSize, Ids(browser).Length);
+        Assert.Equal(Ids(activity).Select(AgentDisplayNames.PublicId), Ids(portable));
+        Assert.Equal("test-grandchild", Ids(activity)[0]);
+        Assert.Equal(completedRoots < 32, Ids(activity).Contains("test-lead", StringComparer.Ordinal));
+        Assert.All(branch, item => Assert.Contains(AgentDisplayNames.PublicId(item.AgentId), Ids(browser)));
+        var newest = Rows(browser)[0];
+        Assert.Equal(AgentDisplayNames.PublicId("test-reviewer"), newest.GetProperty("parentAgentId").GetString());
+        Assert.Equal("Checked the release", newest.GetProperty("lastObservedActivity").GetString());
+        Assert.Equal("Private", browser.RootElement.GetProperty("mainGoal").GetProperty("status").GetString());
+        Assert.False(browser.RootElement.TryGetProperty("graph", out _));
+        Assert.All(new[] { activity, portable, browser }, body => Assert.False(body.RootElement.TryGetProperty("activeAncestryLimited", out _)));
+        Assert.Equal(0, fixture.Semantic.ReadCount);
+        if (completedRoots < 32) Assert.Equal(Ids(portable), Ids(browser));
+    }
+
+    /// <summary>Negotiates gzip only for the opt-in browser JSON while preserving its decoded projection and privacy.</summary>
+    [Fact]
+    public async Task BrowserProjectionNegotiatesGzipWithoutEncodingPortableOrChatResponses()
+    {
+        const string rootId = "compression-lead";
+        using var fixture = new FlowHost(agents: [ObservedNode(rootId, null, AgentWorkState.Active, 1), .. NewerCompleted(36)], sharing: false);
+        using var client = fixture.Factory.CreateClient();
+        var query = "?workspace=" + fixture.WorkspaceId;
+        var flow = "/api/agent-flow" + query;
+        var browser = flow + "&preserveActiveAncestry=true";
+
+        async Task<HttpResponseMessage> Read(string path, string acceptEncoding)
+        {
+            using var request = new HttpRequestMessage(HttpMethod.Get, path);
+            request.Headers.AcceptEncoding.ParseAdd(acceptEncoding);
+            return await client.SendAsync(request, CancellationToken.None);
+        }
+
+        using var identity = await client.GetAsync(browser, CancellationToken.None);
+        using var rejected = await Read(browser, "gzip;q=0, identity");
+        using var gzipResponse = await Read(browser, "gzip");
+        foreach (var response in new[] { identity, rejected, gzipResponse })
+        {
+            response.EnsureSuccessStatusCode();
+            Assert.True(response.Headers.CacheControl?.NoStore);
+            Assert.Contains("Accept-Encoding", response.Headers.Vary);
+        }
+
+        Assert.Empty(identity.Content.Headers.ContentEncoding);
+        Assert.Empty(rejected.Content.Headers.ContentEncoding);
+        Assert.Equal("gzip", Assert.Single(gzipResponse.Content.Headers.ContentEncoding));
+        var wire = await gzipResponse.Content.ReadAsByteArrayAsync(CancellationToken.None);
+        Assert.True(wire.Length < (await identity.Content.ReadAsByteArrayAsync(CancellationToken.None)).Length);
+        using var decoded = new GZipStream(new MemoryStream(wire), CompressionMode.Decompress);
+        using var encodedDocument = await JsonDocument.ParseAsync(decoded, cancellationToken: CancellationToken.None);
+        using var plainDocument = JsonDocument.Parse(await identity.Content.ReadAsStringAsync(CancellationToken.None));
+        Assert.True(JsonElement.DeepEquals(plainDocument.RootElement.GetProperty("agents"), encodedDocument.RootElement.GetProperty("agents")));
+        Assert.Equal("Private", encodedDocument.RootElement.GetProperty("mainGoal").GetProperty("status").GetString());
+
+        using var portable = await Read(flow, "gzip");
+        using var disabled = await Read(flow + "&preserveActiveAncestry=false", "gzip");
+        using var activity = await Read("/api/activity" + query + "&preserveActiveAncestry=true", "gzip");
+        using var chat = await Read("/api/agent-chat" + query + "&task=" + AgentDisplayNames.PublicId(rootId) + "&revalidate=true", "gzip");
+        foreach (var response in new[] { portable, disabled, activity, chat })
+        {
+            response.EnsureSuccessStatusCode();
+            Assert.Empty(response.Content.Headers.ContentEncoding);
+            Assert.DoesNotContain("Accept-Encoding", response.Headers.Vary);
+        }
+
+        using var privateChat = JsonDocument.Parse(await chat.Content.ReadAsStringAsync(CancellationToken.None));
+        Assert.Equal("Private", privateChat.RootElement.GetProperty("sharing").GetString());
+        Assert.Equal(0, fixture.Semantic.ReadCount);
+    }
+
+    /// <summary>Independent observed roots survive a busy branch, with ordinal tie-breaking and explicit capacity limits.</summary>
+    [Fact]
+    public async Task BrowserAncestryKeepsIndependentWorkBeforeExtraChildren()
+    {
+        AgentActivity[] agents = [
+            ObservedNode("big-root", null, AgentWorkState.Active, 0), ObservedNode("solo-root", null, AgentWorkState.Active, 1),
+            ObservedNode("small-root", null, AgentWorkState.Idle, 68), ObservedNode("last-small-child", "small-root", AgentWorkState.Active, 2),
+            .. Enumerable.Range(0, 36).Select(index => ObservedNode($"first-busy-child-{index:D2}", "big-root", AgentWorkState.Active, 2)),
+        ];
+        Task<WorkspaceAgentFlowSnapshot> Read(IReadOnlyList<AgentActivity> observations) => CreateService(
+            new RecordingActivityStore(new(observations, [], [], null, [], null)), new MutableConversationStore(), new RecordingGoalProvider())
+            .ReadAsync(Workspace(), CancellationToken.None, preserveActiveAncestry: true);
+        var selected = await Read(agents);
+        var ids = selected.Agents.Select(agent => agent.AgentId).ToArray();
+        Assert.Equal(32, ids.Length);
+        Assert.True(selected.ActiveAncestryLimited);
+        Assert.Equal(ids, (await Read(agents.Reverse().ToArray())).Agents.Select(agent => agent.AgentId));
+        string[] expected = ["big-root", "solo-root", "small-root", "last-small-child", "first-busy-child-27"];
+        Assert.All(expected, id => Assert.Contains(AgentDisplayNames.PublicId(id), ids));
+        Assert.DoesNotContain(AgentDisplayNames.PublicId("first-busy-child-28"), ids);
+        Assert.All(selected.Agents.Where(agent => agent.IsSubagent), agent => Assert.Contains(agent.ParentAgentId, ids));
+    }
+
+    /// <summary>Only complete paths reserve space, and a valid path longer than the full budget is reported.</summary>
+    [Fact]
+    public async Task BrowserAncestryRejectsMalformedChainsAndReportsGenuinelyOversizedWork()
+    {
+        AgentActivity[] malformed = [
+            ObservedNode("lost", "missing", AgentWorkState.Active, 1),
+            ObservedNode("cycle-a", "cycle-b", AgentWorkState.Active, 1), ObservedNode("cycle-b", "cycle-a", AgentWorkState.Idle, 60),
+            ObservedNode("declared-parent", null, AgentWorkState.Idle, 70) with { Evidence = AgentActivityEvidenceKind.Declared },
+            ObservedNode("declared-child", "declared-parent", AgentWorkState.Active, 1),
+            ObservedNode("real-active", null, AgentWorkState.Active, 3),
+            .. NewerCompleted(36),
+        ];
+        Task<WorkspaceAgentFlowSnapshot> Read(IReadOnlyList<AgentActivity> observations) => CreateService(
+            new RecordingActivityStore(new(observations, [], [], null, [], null)), new MutableConversationStore(), new RecordingGoalProvider())
+            .ReadAsync(Workspace(), CancellationToken.None, preserveActiveAncestry: true);
+        var unusable = await Read(malformed);
+        Assert.Null(unusable.ActiveAncestryLimited);
+        Assert.DoesNotContain(unusable.Agents, row => row.AgentId == AgentDisplayNames.PublicId("declared-parent")
+            || row.AgentId == AgentDisplayNames.PublicId("cycle-b"));
+        var deep = Enumerable.Range(0, 36).Select(index => ObservedNode($"depth-{index}", index == 0 ? null : $"depth-{index - 1}",
+            index == 35 ? AgentWorkState.Active : AgentWorkState.Idle, index == 35 ? 1 : 65)).ToArray();
+        var limited = await Read([.. malformed, .. deep]);
+        Assert.True(limited.ActiveAncestryLimited);
+        Assert.Equal(32, limited.Agents.Count);
+        Assert.Contains(limited.Agents, row => row.AgentId == AgentDisplayNames.PublicId("real-active"));
+        Assert.DoesNotContain(limited.Agents, row => row.AgentId == AgentDisplayNames.PublicId("depth-35"));
     }
 
     /// <summary>Goal privacy and availability remain distinct; a successful empty result means no goal.</summary>
@@ -244,6 +392,15 @@ public sealed class WorkspaceAgentFlowTests
             SummaryEvidence = summaryEvidence,
         };
 
+    private static AgentActivity ObservedNode(string id, string? parent, AgentWorkState state, int minutesAgo) =>
+        Agent(id, parent is not null, AgentActivityEvidenceKind.Observed) with
+        {
+            ParentAgentId = parent, State = state, StartedAtUtc = Now.AddMinutes(-minutesAgo - 1), UpdatedAtUtc = Now.AddMinutes(-minutesAgo),
+        };
+
+    private static IEnumerable<AgentActivity> NewerCompleted(int count) => Enumerable.Range(0, count)
+        .Select(index => ObservedNode($"completed-{index:D2}", null, AgentWorkState.Completed, index + 2));
+
     private static ConversationOverlay Conversation(bool enabled, string? sessionId) => new(enabled,
         enabled ? ConversationSourceStatus.Ready : ConversationSourceStatus.Disabled,
         [new ConversationMessage("event", "native-task", "private-turn", null, "Main", false, ConversationRole.User,
@@ -311,15 +468,22 @@ public sealed class WorkspaceAgentFlowTests
         internal string WorkspaceRoot { get; }
         internal string WorkspaceId { get; }
         internal GuardSemanticIndex Semantic { get; } = new();
-        internal RecordingActivityStore Activity { get; } = new(new([Agent("session:native-task", false,
-            AgentActivityEvidenceKind.Declared)], [], [], null, [], null) { SourceStatus = AgentActivitySourceStatus.Ready });
+        internal RecordingActivityStore Activity { get; }
         internal WebApplicationFactory<Program> Factory { get; }
 
-        internal FlowHost(bool demoMode = false)
+        internal FlowHost(bool demoMode = false, IReadOnlyList<AgentActivity>? agents = null, bool sharing = true)
         {
+            Activity = new(new(agents ?? [Agent("session:native-task", false, AgentActivityEvidenceKind.Declared)], [], [], null, [], null)
+                { SourceStatus = AgentActivitySourceStatus.Ready });
             WorkspaceRoot = Path.Combine(_root, "Workspace");
             Directory.CreateDirectory(Path.Combine(WorkspaceRoot, ".codegraph"));
             File.WriteAllBytes(Path.Combine(WorkspaceRoot, ".codegraph", "codegraph.db"), []);
+            var inbox = Directory.CreateDirectory(Path.Combine(WorkspaceRoot, ".cave", "activity", "inbox"));
+            File.WriteAllText(Path.Combine(inbox.FullName, "0001.json"), JsonSerializer.Serialize(new
+            {
+                schemaVersion = 1, eventId = "exact-qa-owner", kind = "UserPromptSubmit", occurredAtUtc = Now,
+                sessionId = "native-task", turnId = "native-turn", workspaceRoot = WorkspaceRoot, paths = Array.Empty<string>(),
+            }));
             WorkspaceId = MachineWorkspaceCatalogStore.CreateWorkspaceId(WorkspaceRoot);
             Factory = new WebApplicationFactory<Program>().WithWebHostBuilder(builder => builder
                 .UseSetting("Cave:DemoMode", demoMode.ToString(System.Globalization.CultureInfo.InvariantCulture))
@@ -327,12 +491,16 @@ public sealed class WorkspaceAgentFlowTests
                 .UseSetting("Cave:WorkspaceCatalogRoot", Path.Combine(_root, "catalog"))
                 .ConfigureTestServices(services =>
                 {
+                    // The browser projection can wake collection. Keep this fixture's HTTP comparisons
+                    // independent of asynchronous Codex discovery and the machine statistics store.
+                    services.RemoveAll<AgentTelemetryService>();
+                    services.AddSingleton(TestTelemetry.Create());
                     services.RemoveAll<IAgentActivityStore>();
                     services.AddSingleton<IAgentActivityStore>(Activity);
                     services.RemoveAll<ISemanticIndex>();
                     services.AddSingleton<ISemanticIndex>(Semantic);
                     services.RemoveAll<IConversationStore>();
-                    services.AddSingleton<IConversationStore>(new MutableConversationStore { Overlay = Conversation(true, "native-task") });
+                    services.AddSingleton<IConversationStore>(new MutableConversationStore { Overlay = Conversation(sharing, "native-task") });
                     services.RemoveAll<ICodexGoalProvider>();
                     services.AddSingleton<ICodexGoalProvider>(new RecordingGoalProvider());
                 }));

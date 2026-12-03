@@ -4,19 +4,23 @@ from __future__ import annotations
 
 import unittest
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import hashlib
 import io
 import json
 import os
 from pathlib import Path
 import tempfile
+from threading import Barrier
 from unittest.mock import patch
 
 from cave_activity_hook import (
     CAVE_BROWSER_CONTINUATION_PREFIX,
     activity_phase_for,
+    active_pickup_ticket,
+    offer_active_pickup,
     append_event,
+    append_idle_heartbeat,
     append_conversation_message_if_enabled,
     conversation_sharing_enabled,
     claim_browser_messages_for_stop,
@@ -29,8 +33,82 @@ from cave_activity_hook import (
     prune_conversation_messages,
     public_user_prompt,
     register_workspace,
+    tool_capture_requested,
     workspace_id_for,
+    write_json_atomic,
 )
+
+
+
+class ActiveReplyPickupTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.root = Path(self.temporary.name)
+        self.now = datetime.now(timezone.utc)
+        self.payload = {"hook_event_name": "PostToolUse", "session_id": "exact", "turn_id": "turn"}
+        self.ticket, _, _ = active_pickup_ticket(self.root, self.payload)
+        self.outbox = self.ticket.parent.parent / "outbox" / ("0" * 21 + "-" + "b" * 32 + ".json")
+        self.receipt = {
+            "schemaVersion": 1, "messageId": "b" * 32, "sessionId": "exact",
+            "text": "A user message with a unique marker", "state": "Queued",
+            "pickup": {"turnId": "turn", "periodId": "public-period"},
+        }
+        write_json_atomic(self.outbox, self.receipt)
+        write_json_atomic(self.ticket, {
+            "schemaVersion": 1, "sessionId": "exact", "turnId": "turn", "messageId": self.receipt["messageId"],
+            "outboxFile": self.outbox.name, "expiresAtUtc": (self.now + timedelta(minutes=2)).isoformat(),
+        })
+        self.set_sharing("public-period")
+
+    def set_sharing(self, period: str) -> None:
+        write_json_atomic(self.root / ".cave" / "conversation" / "settings.json", {
+            "schemaVersion": 1, "conversationSharingEnabled": True,
+            "agentChatPeriod": {"id": period, "startedAtUtc": self.now.isoformat()},
+        })
+
+    def test_only_the_exact_current_main_post_tool_callback_can_issue_one_token(self) -> None:
+        for change in [
+            {"hook_event_name": "PreToolUse"}, {"session_id": "other"},
+            {"turn_id": "other"}, {"agent_id": "child"},
+        ]:
+            self.assertIsNone(offer_active_pickup(self.root, self.now, self.payload | change))
+        self.assertIsNone(offer_active_pickup(self.root / "foreign", self.now, self.payload))
+        self.assertIsNone(offer_active_pickup(self.root, self.now + timedelta(minutes=3), self.payload))
+        self.set_sharing("new-period")
+        self.assertIsNone(offer_active_pickup(self.root, self.now, self.payload))
+        self.set_sharing("public-period")
+        offered = offer_active_pickup(self.root, self.now, self.payload)
+        self.assertIsNone(offer_active_pickup(self.root, self.now, self.payload))
+        output = offered["hookSpecificOutput"]
+        self.assertEqual("PostToolUse", output["hookEventName"])
+        self.assertNotIn(self.receipt["text"], output["additionalContext"])
+        token_hash = json.loads(self.ticket.read_text(encoding="utf-8"))["tokenHash"]
+        self.assertNotIn(token_hash, output["additionalContext"])
+        self.assertEqual("Queued", json.loads(self.outbox.read_text(encoding="utf-8"))["state"])
+
+    def test_stop_first_delivers_normally_or_settles_an_active_claim_without_replay(self) -> None:
+        self.assertIsNotNone(offer_active_pickup(self.root, self.now, self.payload))
+        stop = self.payload | {"hook_event_name": "Stop"}
+        continued = claim_browser_messages_for_stop(self.root, self.now, stop)
+        self.assertIn(self.receipt["text"], continued["reason"])
+        self.assertFalse(self.ticket.exists())
+        self.assertIsNone(offer_active_pickup(self.root, self.now, self.payload))
+
+    def test_unconfirmed_active_claim_is_terminal_when_its_exact_owner_stops(self) -> None:
+        self.assertIsNotNone(offer_active_pickup(self.root, self.now, self.payload))
+        write_json_atomic(self.outbox, self.receipt | {
+            "state": "Running", "bridgeInstanceId": "codex-active-pickup", "turnId": "turn",
+        })
+        stop = self.payload | {"hook_event_name": "Stop"}
+        self.assertIsNone(claim_browser_messages_for_stop(self.root, self.now, stop | {"turn_id": "other"}))
+        self.assertTrue(self.ticket.exists())
+        self.assertIsNone(claim_browser_messages_for_stop(self.root, self.now, stop))
+        self.assertFalse(self.ticket.exists())
+        failed = json.loads(self.outbox.read_text(encoding="utf-8"))
+        self.assertEqual("Failed", failed["state"])
+        self.assertIs(True, failed["outcomeUnconfirmed"])
+        self.assertIsNone(claim_browser_messages_for_stop(self.root, self.now, stop))
 
 
 class EphemeralSessionTests(unittest.TestCase):
@@ -209,6 +287,40 @@ class ActivityPhaseTests(unittest.TestCase):
 
 
 class ActivityRetentionTests(unittest.TestCase):
+    def test_concurrent_heartbeats_publish_once_without_replacing_the_winner(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            workspace = Path(temporary) / "repo"
+            local_data = Path(temporary) / "local"
+            inbox = workspace / ".cave" / "activity" / "inbox"
+            now = datetime(2026, 12, 2, 12, 1, tzinfo=timezone.utc)
+            payload = {"session_id": "exact-owner", "turn_id": "exact-turn"}
+            count = 12
+            barrier = Barrier(count, timeout=10)
+            original_is_file = Path.is_file
+
+            def check_file(path: Path) -> bool:
+                present = original_is_file(path)
+                if path.parent == inbox:
+                    barrier.wait()  # Every contender saw the missing slot before the first publish.
+                return present
+
+            with patch.dict(os.environ, {"LOCALAPPDATA": str(local_data)}):
+                with patch.object(Path, "is_file", check_file), ThreadPoolExecutor(max_workers=count) as pool:
+                    results = [pool.submit(append_idle_heartbeat, workspace, now + timedelta(seconds=index), payload)
+                               for index in range(count)]
+                    for result in results:
+                        result.result()
+
+            saved, = inbox.glob("*.json")
+            before = saved.read_bytes()
+            self.assertEqual("HookHeartbeat", json.loads(before)["kind"])
+            self.assertFalse(write_json_atomic(saved, {"kind": "replacement"}, create_only=True))
+            self.assertEqual(before, saved.read_bytes())
+            self.assertEqual([], list(inbox.glob("*.tmp")))
+            catalog_record, = (local_data / "CAVE" / "workspaces").glob("*.json")
+            registered_root = Path(json.loads(catalog_record.read_bytes())["workspaceRoot"])
+            self.assertTrue(registered_root.samefile(workspace))
+
     def test_concurrent_event_writes_are_complete_atomic_and_unique(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             workspace = Path(temporary)
@@ -591,6 +703,73 @@ Show the actual project instruction.
 
 
 class ActivityHookIntegrationTests(unittest.TestCase):
+    def test_unobserved_tools_preserve_only_one_heartbeat_and_leave_catalog_unchanged(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            parent = Path(temporary)
+            watched, quiet = parent / "watched", parent / "quiet"
+            local_data = parent / "local"
+            now = datetime(2026, 12, 2, 12, 0, 10, tzinfo=timezone.utc)
+            for workspace in (watched, quiet):
+                (workspace / ".git").mkdir(parents=True)
+
+            def callback(workspace: Path, kind: str, at: datetime) -> None:
+                payload = {"hook_event_name": kind, "session_id": "one-owner", "turn_id": "one-turn",
+                           "cwd": str(workspace), "tool_name": "apply_patch", "tool_input": {"file_path": "src/Exact.cs"}}
+                with (patch("sys.stdin", io.StringIO(json.dumps(payload))), patch("sys.stdout", io.StringIO()),
+                      patch("cave_activity_hook.datetime", wraps=datetime) as clock):
+                    clock.now.return_value = at
+                    self.assertEqual(0, main())
+
+            def events(workspace: Path) -> list[dict]:
+                return [json.loads(path.read_text(encoding="utf-8"))
+                        for path in sorted((workspace / ".cave" / "activity" / "inbox").glob("*.json"))]
+
+            with patch.dict(os.environ, {"LOCALAPPDATA": str(local_data)}):
+                for workspace in (watched, quiet):
+                    callback(workspace, "SessionStart", now)
+                catalog_files = sorted((local_data / "CAVE" / "workspaces").glob("*.json"))
+                before = [(path.read_bytes(), path.stat().st_mtime_ns) for path in catalog_files]
+                callback(quiet, "PreToolUse", now + timedelta(seconds=1))
+                callback(quiet, "PostToolUse", now + timedelta(seconds=2))
+                lease = watched / ".cave" / "activity" / "viewer-demand.json"
+                lease.write_text(json.dumps({"schemaVersion": 1, "issuedAtUtc": now.isoformat(),
+                                             "expiresAtUtc": (now + timedelta(seconds=35)).isoformat()}), encoding="utf-8")
+                callback(watched, "PostToolUse", now + timedelta(seconds=3))
+                callback(quiet, "PostToolUse", now + timedelta(seconds=4))
+                callback(watched, "PostToolUse", now + timedelta(seconds=40))
+
+            self.assertEqual(before, [(path.read_bytes(), path.stat().st_mtime_ns) for path in catalog_files])
+            quiet_events = events(quiet)
+            self.assertEqual({"SessionStart", "HookHeartbeat"}, {event["kind"] for event in quiet_events})
+            self.assertEqual(2, len(quiet_events))
+            heartbeat = next(event for event in quiet_events if event["kind"] == "HookHeartbeat")
+            self.assertEqual(("one-owner", "one-turn", []), (heartbeat["sessionId"], heartbeat["turnId"], heartbeat["paths"]))
+            self.assertNotIn("toolName", heartbeat)
+            self.assertNotIn("summary", heartbeat)
+            self.assertNotIn("isMutation", heartbeat)
+            watched_events = events(watched)
+            self.assertEqual({"SessionStart", "PostToolUse", "HookHeartbeat"}, {event["kind"] for event in watched_events})
+            captured = next(event for event in watched_events if event["kind"] == "PostToolUse")
+            self.assertEqual(["src/Exact.cs"], captured["paths"])
+            self.assertTrue(captured["isMutation"])
+
+    def test_only_a_current_bounded_lease_allows_tool_capture(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            workspace = Path(temporary)
+            marker = workspace / ".cave" / "activity" / "viewer-demand.json"
+            marker.parent.mkdir(parents=True)
+            now = datetime(2026, 12, 2, 12, 0, tzinfo=timezone.utc)
+            self.assertFalse(tool_capture_requested(workspace, now))
+            for issued, expiry in ((now - timedelta(seconds=36), now - timedelta(seconds=1)),
+                                   (now + timedelta(seconds=1), now + timedelta(seconds=36)),
+                                   (now, now + timedelta(days=1))):
+                marker.write_text(json.dumps({"schemaVersion": 1, "issuedAtUtc": issued.isoformat(),
+                                              "expiresAtUtc": expiry.isoformat()}), encoding="utf-8")
+                self.assertFalse(tool_capture_requested(workspace, now))
+            for malformed in ("{}", "[]", '{"schemaVersion":1,"issuedAtUtc":true}', "[" + "0," * 1024):
+                marker.write_text(malformed, encoding="utf-8")
+                self.assertFalse(tool_capture_requested(workspace, now))
+
     def test_interrupt_fails_only_its_running_owner_delivery_without_replaying_queue(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             workspace = Path(temporary)
@@ -692,6 +871,63 @@ class ActivityHookIntegrationTests(unittest.TestCase):
             self.assertEqual("Stop", event["kind"])
             self.assertEqual("session-1", event["sessionId"])
             self.assertNotIn("sensitive assistant text", event_text)
+
+    def test_parent_hook_cannot_capture_in_child_worktrees_or_bind_from_tool_paths(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            parent = Path(temporary)
+            projects = [parent / name for name in ("one", "two")]
+            for project in projects:
+                (project / ".git").mkdir(parents=True)
+                settings = project / ".cave" / "conversation" / "settings.json"
+                settings.parent.mkdir(parents=True)
+                settings.write_text('{"schemaVersion":1,"conversationSharingEnabled":true}', encoding="utf-8")
+
+            for kind in ("UserPromptSubmit", "PreToolUse", "Stop"):
+                payload = {
+                    "hook_event_name": kind, "session_id": "parent-chat", "cwd": str(parent),
+                    "turn_id": "turn-1", "prompt": "parent prompt", "last_assistant_message": "parent final",
+                    "tool_input": {"file_path": str(projects[0] / "Program.cs")} if kind == "PreToolUse" else None,
+                }
+                output = io.StringIO()
+                with (
+                    patch("sys.stdin", io.StringIO(json.dumps(payload))),
+                    patch("sys.stdout", output),
+                    patch("cave_activity_hook.has_root_marker", side_effect=lambda path: path in projects),
+                    patch("cave_activity_hook.register_workspace") as register,
+                ):
+                    self.assertEqual(0, main())
+                    register.assert_not_called()
+                self.assertEqual({"continue": True} if kind == "Stop" else None,
+                                 json.loads(output.getvalue()) if output.getvalue() else None)
+            for project in projects:
+                self.assertFalse((project / ".cave" / "activity" / "inbox").exists())
+                self.assertFalse((project / ".cave" / "conversation" / "inbox").exists())
+
+    def test_native_workspace_stays_the_owner_when_a_tool_mentions_a_sibling(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            parent = Path(temporary)
+            owner, sibling = parent / "owner", parent / "sibling"
+            (owner / ".git").mkdir(parents=True)
+            (sibling / ".git").mkdir(parents=True)
+            settings = owner / ".cave" / "conversation" / "settings.json"
+            settings.parent.mkdir(parents=True)
+            settings.write_text('{"schemaVersion":1,"conversationSharingEnabled":true}', encoding="utf-8")
+            payload = {
+                "hook_event_name": "UserPromptSubmit", "session_id": "owned-chat", "cwd": str(owner),
+                "turn_id": "turn-1", "prompt": "owned prompt",
+                "tool_input": {"file_path": str(sibling / "Program.cs")},
+            }
+            with (
+                patch("sys.stdin", io.StringIO(json.dumps(payload))),
+                patch("cave_activity_hook.register_workspace") as register,
+            ):
+                self.assertEqual(0, main())
+                register.assert_called_once()
+                self.assertEqual(owner.resolve(), register.call_args.args[0])
+            event = next((owner / ".cave" / "activity" / "inbox").glob("*.json"))
+            self.assertEqual([], json.loads(event.read_text(encoding="utf-8"))["paths"])
+            self.assertEqual(1, len(list((owner / ".cave" / "conversation" / "inbox").glob("*.json"))))
+            self.assertFalse((sibling / ".cave").exists())
 
     def test_interrupt_records_terminal_activity_without_public_text_or_continuation(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

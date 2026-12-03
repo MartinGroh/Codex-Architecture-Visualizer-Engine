@@ -6,6 +6,7 @@ import { AgentInspector, type AgentInspectorTarget } from './AgentInspector'
 import { AgentFlowBubble } from './AgentFlowBubble'
 import { useAgentFlowBubbles } from './agentFlowBubbles'
 import { useAgentChat } from './agentChat'
+import { UnavailableDetail } from './ActivityDetailStatus'
 import { MainGoal } from './AgentWorkContext'
 import { AgentModelLabel } from './AgentModel'
 import { LongText } from './LongText'
@@ -122,15 +123,20 @@ function CanvasFraming({ bounds, arrangement, focus, nodes }: { bounds: Rect; ar
 }
 
 /** Second, spatial flow presentation over the existing evidence-only timeline. */
-export function AgentFlowGraph({ timeline, lanes, focused, onOpenWall }: {
+export function AgentFlowGraph({ timeline, lanes, focused, onOpenWall, selectedAgentKey, onSelectAgent }: {
   timeline: MachineActivityProjectTimeline
   lanes: MachineActivityLane[]
   focused: boolean
   onOpenWall: (taskId: string) => void
+  selectedAgentKey?: string | null
+  onSelectAgent?: (agentId: string | null) => void
 }) {
   const [layout, setLayout] = useState<(AgentFlowLayout & { arrangement: string; mode: AgentFlowLayoutMode; topologyKey: string }) | null>(null)
   const [layoutError, setLayoutError] = useState<string | null>(null)
-  const [selectedId, setSelectedId] = useState<string | null>(null)
+  const [localSelection, setSelectedId] = useState<string | null>(null)
+  const selectedId = selectedAgentKey
+    ? lanes.find(({ agent }) => agent.publicId === selectedAgentKey)?.agent.agentId ?? null
+    : localSelection
   const [target, setTarget] = useState<AgentInspectorTarget>()
   const [mode, setMode] = useState<AgentFlowLayoutMode>(() => {
     try { return layoutChoices.find((choice) => choice.id === localStorage.getItem(layoutSetting))?.id ?? 'mindmap' }
@@ -208,7 +214,14 @@ export function AgentFlowGraph({ timeline, lanes, focused, onOpenWall }: {
   function inspect(id: string | null) {
     const bubble = id ? bubbleById.get(id) : undefined
     const agentId = bubble?.parent ?? id
-    setSelectedId(agentId)
+    const key = lanes.find(({ agent }) => agent.agentId === agentId)?.agent.publicId
+    if (key && onSelectAgent) {
+      setSelectedId(null)
+      onSelectAgent(key)
+    } else {
+      setSelectedId(agentId)
+      if (selectedAgentKey) onSelectAgent?.(null)
+    }
     setTarget(bubble ? { agentId: bubble.parent, section: bubble.messageId ? 'Conversation' : 'Activity', evidence: bubble.reading?.evidence,
       message: bubble.messageId ? { messageId: bubble.messageId, periodId: chat.periodId, sharing: chat.sharing, read: !!bubble.reading } : undefined } : undefined)
     if (agentId && agentId !== 'project-hub') {
@@ -221,7 +234,7 @@ export function AgentFlowGraph({ timeline, lanes, focused, onOpenWall }: {
     try { localStorage.setItem(layoutSetting, next) } catch { /* The current view still accepts the choice when browser storage is restricted. */ }
   }
   const closeAgent = () => {
-    setSelectedId(null)
+    inspect(null)
     picker.current?.focus()
   }
   function focusBranch() {
@@ -245,7 +258,7 @@ export function AgentFlowGraph({ timeline, lanes, focused, onOpenWall }: {
   const operations: FlowOperation[] = ['Thinking', 'Reading', 'Editing', 'Validating', 'Working', 'Idle', 'Completed']
   return <div className="flow2" data-layout={layout?.mode ?? mode}>
     <div className="flow2-toolbar">
-      <button className="flow2-goal" type="button" aria-pressed={selectedId === 'project-hub'} onClick={() => setSelectedId(selectedId === 'project-hub' ? null : 'project-hub')}>
+      <button className="flow2-goal" type="button" aria-pressed={selectedId === 'project-hub'} onClick={() => inspect(selectedId === 'project-hub' ? null : 'project-hub')}>
         <strong>Current work</strong> <span>{getLongTextExcerpt(timeline.goal?.goal?.objective ?? timeline.prompt?.text ?? 'Observed task', 'plain')}</span>
       </button>
       <select ref={picker} aria-label="Select an agent" value={selected?.agent.agentId ?? ''} onChange={(event) => inspect(event.target.value || null)}>
@@ -298,12 +311,13 @@ export function AgentFlowGraph({ timeline, lanes, focused, onOpenWall }: {
             <Background gap={20} size={1} /><Controls showInteractive={false} fitViewOptions={frame} />
           </ReactFlow>
         </div>
+        {selectedAgentKey && !selected && <UnavailableDetail kind="agent" pending={false} onClear={closeAgent} />}
         {selectedId === 'project-hub' && <aside className="flow2-detail flow2-detail--project" aria-label="Project goal and prompt">
           <header><h3>Current work</h3><button type="button" onClick={() => setSelectedId(null)} aria-label="Close project details"><X size={16} /></button></header>
           <MainGoal goal={timeline.goal} sharingEnabled={timeline.sharingEnabled} />
           <h4>Project prompt</h4>{timeline.prompt
             ? <LongText title="project prompt" text={timeline.prompt.text} truncated={timeline.prompt.isTruncated}><p>{timeline.prompt.text}</p></LongText>
-            : <p>Prompt text is not shared.</p>}
+            : <p>{timeline.sharingEnabled ? 'No shared prompt was captured for this task.' : 'Prompt sharing is off for this project.'}</p>}
         </aside>}
         {selected && <AgentInspector key={timeline.workspace.workspaceId} lane={selected} taskId={selectedTask} chat={chat} target={target}
           workspaceId={timeline.workspace.workspaceId} sharingEnabled={timeline.sharingEnabled}

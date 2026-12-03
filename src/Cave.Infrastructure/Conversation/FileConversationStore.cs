@@ -162,6 +162,8 @@ public sealed class FileConversationStore(TimeProvider? timeProvider = null) : I
         await SharingWrites.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
+            await using var queueLock = OperatingSystem.IsMacOS() ? null
+                : await ConversationControlJournal.AcquireQueueLockAsync(canonicalRoot, cancellationToken).ConfigureAwait(false);
             var current = await ReadSettingsAsync(canonicalRoot, cancellationToken).ConfigureAwait(false);
             var period = enabled
                 ? current.AgentChatPeriod ?? new AgentChatSharingPeriod(Guid.NewGuid(), (timeProvider ?? TimeProvider.System).GetUtcNow())

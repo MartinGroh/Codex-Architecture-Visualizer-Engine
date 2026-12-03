@@ -16,7 +16,7 @@ public sealed class NativeGitDeltaProviderTests
     [Fact]
     public void GitProcessUsesClosedPrivateStandardInput()
     {
-        var startInfo = NativeGitDeltaProvider.CreateStartInfo(
+        var startInfo = NativeGitCommand.CreateStartInfo(
             Path.GetTempPath(),
             ["rev-parse", "--verify", "HEAD^{commit}"]);
 
@@ -84,6 +84,53 @@ public sealed class NativeGitDeltaProviderTests
                 File.SetAttributes(path, FileAttributes.Normal);
             }
 
+            Directory.Delete(repository, recursive: true);
+        }
+    }
+
+    /// <summary>Associates batched hunks with the exact old/new path across deletes, renames, and quoted names.</summary>
+    [Fact]
+    public async Task BatchedPatchKeepsDistinctPathsAndHunkRanges()
+    {
+        var repository = Directory.CreateTempSubdirectory("cave-git-batched-").FullName;
+        try
+        {
+            RunGit(repository, "init");
+            RunGit(repository, "config", "user.email", "cave-tests@example.invalid");
+            RunGit(repository, "config", "user.name", "CAVE Tests");
+            RunGit(repository, "config", "diff.noprefix", "true");
+            const string modified = "Blåbær with spaces.cs";
+            const string removed = "Delete this.cs";
+            const string renamed = "Flyttet fil.cs";
+            const string original = "Original.cs";
+            var quoted = OperatingSystem.IsWindows() ? "Another with spaces.cs" : "quoted\tname.cs";
+            var content = string.Join('\n', Enumerable.Range(1, 12).Select(i => $"line {i}")) + "\n";
+            foreach (var file in new[] { modified, original, quoted })
+                await File.WriteAllTextAsync(Path.Combine(repository, file), content);
+            await File.WriteAllTextAsync(Path.Combine(repository, removed), "deleted first\ndeleted second\ndeleted third\n");
+            RunGit(repository, "add", "--", ".");
+            RunGit(repository, "commit", "-m", "baseline");
+            await File.WriteAllTextAsync(Path.Combine(repository, modified), content.Replace("line 2\n", "changed second\n", StringComparison.Ordinal));
+            await File.WriteAllTextAsync(Path.Combine(repository, quoted), content.Replace("line 5\n", "changed fifth\n", StringComparison.Ordinal));
+            File.Delete(Path.Combine(repository, removed));
+            RunGit(repository, "mv", "--", original, renamed);
+            await File.WriteAllTextAsync(Path.Combine(repository, renamed), content.Replace("line 9\n", "changed ninth\n", StringComparison.Ordinal));
+
+            var result = await new NativeGitDeltaProvider().ReadAsync(repository,
+                new GitBaselineRequest(GitBaselineKind.Head, null), CancellationToken.None);
+            Assert.Equal(4, result.Files.Count);
+            var byPath = result.Files.ToDictionary(file => file.FilePath, StringComparer.Ordinal);
+            Assert.Equal(new GitHunkDelta(2, 1, 2, 1), Assert.Single(byPath[modified].Hunks));
+            Assert.Equal(new GitHunkDelta(5, 1, 5, 1), Assert.Single(byPath[quoted].Hunks));
+            Assert.Equal(new GitHunkDelta(1, 3, 0, 0), Assert.Single(byPath[removed].Hunks));
+            Assert.Equal(GitFileChangeKind.Renamed, byPath[renamed].Kind);
+            Assert.Equal(original, byPath[renamed].PreviousPath);
+            Assert.Equal(new GitHunkDelta(9, 1, 9, 1), Assert.Single(byPath[renamed].Hunks));
+        }
+        finally
+        {
+            foreach (var path in Directory.EnumerateFileSystemEntries(repository, "*", SearchOption.AllDirectories))
+                File.SetAttributes(path, FileAttributes.Normal);
             Directory.Delete(repository, recursive: true);
         }
     }

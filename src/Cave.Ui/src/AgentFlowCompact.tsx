@@ -25,7 +25,7 @@ export function AgentFlowCompact({ lanes, openAgentId, onDismiss, workspaceId }:
               <span className="agent-flow-compact__caption">
                 <strong title={`Display alias for ${agent.agentId}`}>{name}</strong>
                 <AgentModelLabel configuration={agent.configuration} />
-                <small>{active ? agent.phase ?? 'Working' : 'Done'} · {focusLabel}</small>
+                <small>{active ? agent.phase ?? 'Working' : agent.state === 'Completed' || lane.completionSummary ? 'Done' : 'Idle'} · {focusLabel}</small>
                 <span className="agent-flow-compact__excerpt">{getLongTextExcerpt(focus, 'plain')}</span>
               </span>
               <ChevronRight className="agent-flow-compact__chevron" size={18} aria-hidden="true" />
@@ -44,7 +44,9 @@ export function AgentFlowCompact({ lanes, openAgentId, onDismiss, workspaceId }:
                   </li>
                 ))}
               </ol>
-              {!active && <><strong>Completed summary</strong>
+              {lane.prompt && <><strong>Task prompt</strong>
+                <LongText text={lane.prompt.text} title="task prompt" truncated={lane.prompt.isTruncated} compact /></>}
+              {!active && (agent.state === 'Completed' || lane.completionSummary) && <><strong>Completed summary</strong>
                 <AgentCompletionSummary lane={lane} />
                 <button type="button" className="machine-project-flow__dismiss" onClick={() => onDismiss(agent.agentId, agent.updatedAtUtc)}><Check size={14} /> Done</button></>}
             </div>

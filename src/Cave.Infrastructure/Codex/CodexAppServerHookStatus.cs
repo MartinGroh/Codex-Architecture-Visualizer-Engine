@@ -21,6 +21,12 @@ public enum CaveHookStatus
     Demo,
 }
 
+/// <summary>Separates trust reported by the viewer's command, Desktop and the standalone CLI.</summary>
+/// <param name="Status">Trust reported by the existing viewer command.</param>
+/// <param name="DesktopStatus">Trust reported by the Desktop backend, when identifiable.</param>
+/// <param name="CliStatus">Trust reported by the standalone CLI.</param>
+public sealed record CaveHookCaptureStatus(CaveHookStatus Status, CaveHookStatus? DesktopStatus, CaveHookStatus? CliStatus);
+
 /// <summary>Reads effective hook trust through the local Codex App Server on demand.</summary>
 /// <param name="workspaceRoot">A host-owned directory for Codex plugin discovery.</param>
 /// <param name="codexCommand">The configured Codex command, or null for normal executable discovery.</param>
@@ -28,12 +34,12 @@ public enum CaveHookStatus
 public sealed class CodexAppServerHookStatus(string workspaceRoot, string? codexCommand, TimeProvider timeProvider) : IDisposable
 {
     private readonly SemaphoreSlim _gate = new(1, 1);
-    private (long CheckedAt, CaveHookStatus Status)? _lastCheck;
+    private (long CheckedAt, CaveHookCaptureStatus Status)? _lastCheck;
 
     /// <summary>Checks the current Codex trust state. Concurrent callers share the result of one probe.</summary>
     /// <param name="cancellationToken">Signals when the caller no longer needs the result.</param>
     /// <returns>The reduced trust state without native command, path, or hash data.</returns>
-    public async Task<CaveHookStatus> ReadAsync(CancellationToken cancellationToken)
+    public async Task<CaveHookCaptureStatus> ReadAsync(CancellationToken cancellationToken)
     {
         await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
@@ -45,20 +51,24 @@ public sealed class CodexAppServerHookStatus(string workspaceRoot, string? codex
 
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             timeout.CancelAfter(TimeSpan.FromSeconds(5));
-            CaveHookStatus status;
-            try
-            {
-                status = await ProbeAsync(timeout.Token).ConfigureAwait(false);
-            }
-            catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
-            {
-                status = CaveHookStatus.Unavailable;
-            }
-            catch (Exception exception) when (exception is IOException or JsonException or InvalidOperationException
-                or KeyNotFoundException or Win32Exception or TimeoutException)
-            {
-                status = CaveHookStatus.Unavailable;
-            }
+            var standalone = CodexAppServerProcess.ResolveStandaloneCommand();
+            string? desktopSelection = null;
+            var invalidDesktopSelection = false;
+            try { desktopSelection = CodexAppServerProcess.ResolveDesktopSelection(); }
+            catch (InvalidOperationException) { invalidDesktopSelection = true; }
+            var desktop = desktopSelection ?? (invalidDesktopSelection ? null : FindRunningWindowsDesktop());
+            var cliProbe = ProbeSafelyAsync(standalone, timeout.Token, cancellationToken);
+            var desktopProbe = desktop is null ? null : ProbeSafelyAsync(desktop, timeout.Token, cancellationToken);
+            var viewerProbe = !string.IsNullOrWhiteSpace(codexCommand)
+                ? codexCommand.Equals(desktop, StringComparison.OrdinalIgnoreCase) ? desktopProbe!
+                : codexCommand.Equals(standalone, StringComparison.OrdinalIgnoreCase) ? cliProbe
+                : ProbeSafelyAsync(codexCommand, timeout.Token, cancellationToken)
+                : invalidDesktopSelection ? Task.FromResult(CaveHookStatus.Unavailable)
+                : desktopSelection is not null ? desktopProbe! : cliProbe;
+            var status = new CaveHookCaptureStatus(
+                await viewerProbe.ConfigureAwait(false),
+                desktopProbe is null ? null : await desktopProbe.ConfigureAwait(false),
+                await cliProbe.ConfigureAwait(false));
 
             _lastCheck = (timeProvider.GetTimestamp(), status);
             return status;
@@ -72,9 +82,52 @@ public sealed class CodexAppServerHookStatus(string workspaceRoot, string? codex
     /// <inheritdoc />
     public void Dispose() => _gate.Dispose();
 
-    private async Task<CaveHookStatus> ProbeAsync(CancellationToken cancellationToken)
+    private async Task<CaveHookStatus> ProbeSafelyAsync(string command, CancellationToken probeToken, CancellationToken cancellationToken)
     {
-        using var process = new Process { StartInfo = CodexAppServerProcess.CreateStartInfo(codexCommand) };
+        try { return await ProbeAsync(command, probeToken).ConfigureAwait(false); }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested) { return CaveHookStatus.Unavailable; }
+        catch (Exception exception) when (exception is IOException or JsonException or InvalidOperationException
+            or KeyNotFoundException or Win32Exception or TimeoutException) { return CaveHookStatus.Unavailable; }
+    }
+
+    private static string? FindRunningWindowsDesktop()
+    {
+        if (!OperatingSystem.IsWindows()) return null;
+
+        // The stable viewer can outlive Codex and lacks its launch environment. Only accept
+        // a live packaged Desktop binary. A PATH shim is not evidence of Desktop's policy.
+        var windowsApps = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "WindowsApps");
+        var paths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var process in Process.GetProcessesByName("codex"))
+        {
+            using (process)
+            {
+                try
+                {
+                    var path = process.MainModule?.FileName;
+                    if (path is not null && IsPackagedWindowsDesktopBackend(windowsApps, path)) paths.Add(path);
+                }
+                catch (Exception exception) when (exception is InvalidOperationException or Win32Exception) { }
+            }
+        }
+
+        return paths.Count == 1 ? paths.Single() : null;
+    }
+
+    internal static bool IsPackagedWindowsDesktopBackend(string windowsApps, string path)
+    {
+        var parts = Path.GetRelativePath(windowsApps, path).Split(Path.DirectorySeparatorChar);
+        return parts.Length == 4
+            && parts[0].StartsWith("OpenAI.Codex_", StringComparison.OrdinalIgnoreCase)
+            && parts[0].EndsWith("__2p2nqsd0c76g0", StringComparison.OrdinalIgnoreCase)
+            && parts[1].Equals("app", StringComparison.OrdinalIgnoreCase)
+            && parts[2].Equals("resources", StringComparison.OrdinalIgnoreCase)
+            && parts[3].Equals("codex.exe", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private async Task<CaveHookStatus> ProbeAsync(string command, CancellationToken cancellationToken)
+    {
+        using var process = new Process { StartInfo = CodexAppServerProcess.CreateStartInfo(command) };
         if (!process.Start())
         {
             return CaveHookStatus.Unavailable;

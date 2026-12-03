@@ -26,6 +26,13 @@ export function readCodexAttributes(source: string): Record<string, string> | nu
   return attributes
 }
 
+/** Reads a standalone browser completion without interpreting literal examples or future attributes. */
+export function browserCompletionTitle(source: string): string | null {
+  const match = /^::browser-complete\{[ \t]*(title[ \t]*=[ \t]*"(?:[^"\\\r\n]|\\[^\r\n])*")[ \t]*\}$/u.exec(source.trim())
+  const title = match && readCodexAttributes(match[1])?.title?.trim()
+  return title && !/[\u0000-\u001F\u007F]/u.test(title) ? title : null
+}
+
 interface Fence { marker: string; length: number }
 
 function nextFence(line: string, fence: Fence | null): Fence | null {

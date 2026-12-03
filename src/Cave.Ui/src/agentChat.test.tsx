@@ -1,4 +1,4 @@
-import { cleanup, renderHook, waitFor } from '@testing-library/react'
+import { act, cleanup, renderHook, waitFor } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { mergeChatHistory, useAgentChat, type AgentChatMessage, type AgentChatResponse } from './agentChat'
 
@@ -18,6 +18,7 @@ function response(periodId: string, ...messages: AgentChatMessage[]): AgentChatR
 
 afterEach(() => {
   cleanup()
+  vi.useRealTimers()
   vi.unstubAllGlobals()
 })
 
@@ -42,6 +43,111 @@ describe('agent chat history', () => {
 })
 
 describe('agent chat polling', () => {
+  it('revalidates the live compose response without persisting or reusing a private or failed snapshot', async () => {
+    const tagged = (value: AgentChatResponse, tag: string) => Response.json(value, { headers: { ETag: tag } })
+    const first = { ...response('period-1', message('a', 'First publication', 1)), replies: { canQueue: true, canSteer: false } }
+    const changed = { ...response('period-1', message('b', 'Next publication', 2)), replies: { canQueue: false, canSteer: false } }
+    const fetcher = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(tagged(first, '"first"'))
+      .mockResolvedValueOnce(new Response(null, { status: 304, headers: { ETag: '"first"' } }))
+      .mockResolvedValueOnce(tagged(changed, '"changed"'))
+      .mockResolvedValueOnce(tagged({ ...response(''), sharing: 'Private', agents: [] }, '"ignore-private"'))
+      .mockResolvedValueOnce(tagged(response('period-2', message('c', 'New period', 3)), '"new-period"'))
+      .mockResolvedValueOnce(new Response(null, { status: 503 }))
+      .mockResolvedValueOnce(tagged(response('period-3', message('d', 'Recovered', 4)), '"recovered"'))
+      .mockResolvedValueOnce(tagged(response('other-period', message('e', 'Other workspace', 5)), '"other"'))
+    vi.stubGlobal('fetch', fetcher)
+    const { result, rerender } = renderHook(({ workspace }) => useAgentChat(workspace, 'task', true, { intervalMs: 15_000, mode: 'compose' }),
+      { initialProps: { workspace: 'workspace-a' } })
+    const wake = () => act(async () => { window.dispatchEvent(new Event('online')) })
+    const messages = () => result.current.agents[0]?.messages.map(({ text }) => text)
+    const requestValidator = () => new Headers(fetcher.mock.lastCall?.[1]?.headers).get('If-None-Match')
+
+    await waitFor(() => expect(messages()).toEqual(['First publication']))
+    const shown = result.current.agents
+    expect(requestValidator()).toBeNull()
+    await wake()
+    expect(requestValidator()).toBe('"first"')
+    expect(result.current.agents).toBe(shown)
+    expect(result.current.replies?.canQueue).toBe(true)
+    await wake()
+    expect(requestValidator()).toBe('"first"')
+    expect(messages()).toEqual(['First publication', 'Next publication'])
+    expect(result.current.replies?.canQueue).toBe(false)
+    await wake()
+    expect(requestValidator()).toBe('"changed"')
+    expect(result.current.sharing).toBe('Private')
+    expect(result.current.agents).toEqual([])
+    await wake()
+    expect(requestValidator()).toBeNull()
+    expect(messages()).toEqual(['New period'])
+    await wake()
+    expect(requestValidator()).toBe('"new-period"')
+    expect(result.current.status).toBe('Reconnecting')
+    expect(result.current.agents).toEqual([])
+    await wake()
+    expect(requestValidator()).toBeNull()
+    expect(messages()).toEqual(['Recovered'])
+
+    rerender({ workspace: 'workspace-b' })
+    await waitFor(() => expect(messages()).toEqual(['Other workspace']))
+    expect(requestValidator()).toBeNull()
+    expect(fetcher.mock.calls.every(([, options]) => options?.cache === 'no-store' && !options.method)).toBe(true)
+  })
+
+  it('lets an in-flight read finish, suspends filtered polls and wakes on reveal or online', async () => {
+    vi.useFakeTimers()
+    let finish!: (value: Response) => void
+    const reply = () => Response.json(response('period-1', message('a', 'Shared title', 1)))
+    const fetcher = vi.fn<typeof fetch>(async () => reply())
+      .mockImplementationOnce(async () => reply())
+      .mockImplementationOnce(() => new Promise((resolve) => { finish = resolve }))
+    vi.stubGlobal('fetch', fetcher)
+    const { rerender } = renderHook(({ paused }) => useAgentChat('workspace-a', 'task', true, { mode: 'compose', pauseRecurring: paused }),
+      { initialProps: { paused: false } })
+    const advance = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms) })
+    await advance(2_000)
+    expect(fetcher).toHaveBeenCalledTimes(2)
+    rerender({ paused: true })
+    expect(fetcher.mock.calls[1][1]?.signal?.aborted).toBe(false)
+    await act(async () => { finish(reply()) })
+    await advance(4_300)
+    expect(fetcher).toHaveBeenCalledTimes(2)
+    await act(async () => {
+      window.dispatchEvent(new Event('online'))
+      window.dispatchEvent(new Event('online'))
+    })
+    await advance(4_300)
+    expect(fetcher).toHaveBeenCalledTimes(3)
+    rerender({ paused: false })
+    expect(fetcher).toHaveBeenCalledTimes(4)
+    await advance(2_000)
+    expect(fetcher).toHaveBeenCalledTimes(5)
+  })
+
+  it('wakes the exact chat on online and waits for a successful read without repeating a request', async () => {
+    let finish!: (value: Response) => void
+    const fetcher = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(new Response(null, { status: 404 }))
+      .mockReturnValueOnce(new Promise((resolve) => { finish = resolve }))
+    vi.stubGlobal('fetch', fetcher)
+    const hook = renderHook(() => useAgentChat('workspace-a', 'task', true, { intervalMs: 15_000, mode: 'compose' }))
+    await waitFor(() => expect(hook.result.current.status).toBe('Unavailable'))
+    await act(async () => {
+      window.dispatchEvent(new Event('online'))
+      window.dispatchEvent(new Event('online'))
+    })
+    expect(fetcher).toHaveBeenCalledTimes(2)
+    expect(hook.result.current.status).toBe('Unavailable')
+    expect(fetcher).toHaveBeenLastCalledWith('/api/agent-chat?workspace=workspace-a&task=task&compose=true', expect.not.objectContaining({ method: 'POST' }))
+    await act(async () => { finish(Response.json(response('period-1', message('a', 'Recovered', 1)))) })
+    expect(hook.result.current.status).toBe('Available')
+    expect(hook.result.current.agents[0].messages[0].text).toBe('Recovered')
+    hook.unmount()
+    window.dispatchEvent(new Event('online'))
+    expect(fetcher).toHaveBeenCalledTimes(2)
+  })
+
   it('stops the in-flight read and omits content when the observed sharing flag turns off', async () => {
     const fetcher = vi.fn<typeof fetch>(() => new Promise<Response>(() => {}))
     vi.stubGlobal('fetch', fetcher)

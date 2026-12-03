@@ -6,6 +6,7 @@ import { unified } from 'unified'
 import { visit } from 'unist-util-visit'
 import { compareChatMessages, type AgentChatArtifact, type AgentChatMessage } from './agentChat'
 import { remarkCodexAttribution } from './codexTextFormat'
+import { questionReplyTitle } from './questionReply'
 
 interface AgentChatMarkdown {
   caption: string
@@ -44,6 +45,23 @@ export function readAgentChatMarkdown(text: string, attributed = false): AgentCh
     }
   })
   return { caption, visibleText: blocks.join(' '), diagrams }
+}
+
+/** Uses the readable prompt as a compact, plain-text chat heading. */
+export function chatPromptHeading(text: string): string {
+  // Native prompt markers can sit before the first line or beside the operator's text.
+  const prose = text
+    .replace(/\[(?:image|attachment)\s+#\d+\]/gi, '')
+    .replace(/<(image|attachment)(?:\s[^<>]*?)?(?:\s*\/>|>[\s\S]*?<\/\1>)/gi, '')
+  let first = ''
+  visit(markdown.parse(questionReplyTitle(prose)), ['heading', 'paragraph', 'tableCell'], (node) => {
+    first = toString(node, { includeImageAlt: false, includeHtml: false }).replace(/\s+/g, ' ').trim()
+    return first ? false : undefined
+  })
+  if (first.length <= 96) return first
+  const prefix = first.slice(0, 95).replace(/[\uD800-\uDBFF]$/u, '')
+  const boundary = prefix.lastIndexOf(' ')
+  return (boundary >= 64 ? prefix.slice(0, boundary) : prefix) + '…'
 }
 
 export function chatMessageOutputs(message: AgentChatMessage, markdown: AgentChatMarkdown): AgentChatOutput[] {

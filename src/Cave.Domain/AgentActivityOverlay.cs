@@ -114,6 +114,9 @@ public sealed record AgentActivity(
     /// <summary>The last meaningful observed work action, excluding lifecycle-only hooks.</summary>
     public string? LastObservedActivity { get; init; }
 
+    /// <summary>The latest hook-observed instruction belonging to this main task.</summary>
+    public AgentInstructionMarker? LatestInstruction { get; init; }
+
     /// <summary>A privacy-preserving external correlation key supplied by Application.</summary>
     public string? PublicId { get; init; }
 

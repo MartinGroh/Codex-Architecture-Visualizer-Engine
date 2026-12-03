@@ -1,3 +1,4 @@
+using System.Text.Json.Serialization;
 using Cave.Domain;
 
 namespace Cave.Application;
@@ -39,14 +40,16 @@ public sealed class WorkspaceAgentFlowService(
     /// <summary>Reads the selected workspace's lightweight flow without exposing native task identifiers or chat.</summary>
     /// <param name="workspace">The already resolved opaque catalog selection.</param>
     /// <param name="cancellationToken">Signals that all underlying reads should stop.</param>
+    /// <param name="preserveActiveAncestry">Keeps complete observed active paths within the browser's bounded view.</param>
     /// <returns>The versioned, bounded activity and main-goal projection.</returns>
     public async Task<WorkspaceAgentFlowSnapshot> ReadAsync(
         WorkspaceCatalogEntry workspace,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool preserveActiveAncestry = false)
     {
         ArgumentNullException.ThrowIfNull(workspace);
         cancellationToken.ThrowIfCancellationRequested();
-        var currentActivity = await activity.ReadAsync(workspace, cancellationToken).ConfigureAwait(false);
+        var currentActivity = await activity.ReadAsync(workspace, cancellationToken, preserveActiveAncestry).ConfigureAwait(false);
         var conversation = await conversations.ReadAsync(workspace.WorkspaceRoot, cancellationToken)
             .ConfigureAwait(false);
         var agents = currentActivity.Agents.Select(agent => new WorkspaceAgentFlowAgent(
@@ -75,7 +78,10 @@ public sealed class WorkspaceAgentFlowService(
             sourceMode, currentActivity.GeneratedAtUtc, currentActivity.SourceUpdatedAtUtc,
             currentActivity.SourceStatus,
             currentActivity.Error is null ? null : "Some workspace activity evidence could not be read.",
-            currentActivity.TotalAgentCount, agents, ProjectMainGoal(conversation));
+            currentActivity.TotalAgentCount, agents, ProjectMainGoal(conversation))
+        {
+            ActiveAncestryLimited = currentActivity.ActiveAncestryLimited ? true : null,
+        };
     }
 
     private static WorkspaceAgentFlowMainGoal ProjectMainGoal(ConversationOverlay conversation)
@@ -139,7 +145,12 @@ public sealed record WorkspaceAgentFlowSnapshot(
     string? Error,
     int TotalAgentCount,
     IReadOnlyList<WorkspaceAgentFlowAgent> Agents,
-    WorkspaceAgentFlowMainGoal MainGoal);
+    WorkspaceAgentFlowMainGoal MainGoal)
+{
+    /// <summary>Reports when the browser projection could not fit all verified active work and its ancestry.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public bool? ActiveAncestryLimited { get; init; }
+}
 
 /// <summary>Contains one bounded activity row with an external correlation key and declared focus.</summary>
 /// <param name="AgentId">The lowercase SHA256 correlation key; never a native Codex task identifier.</param>

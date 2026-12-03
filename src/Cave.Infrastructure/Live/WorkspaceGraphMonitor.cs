@@ -11,8 +11,10 @@ namespace Cave.Infrastructure.Live;
 public sealed class WorkspaceGraphMonitor : IAsyncDisposable
 {
     private const string FullReconciliationMarker = "\0full-reconciliation";
+    private const string IdleMarker = "\0idle";
     private static readonly TimeSpan ActiveOverlayInterval = TimeSpan.FromSeconds(2);
     private static readonly TimeSpan IdleOverlayInterval = TimeSpan.FromSeconds(15);
+    private static readonly TimeSpan WatcherIdleGrace = TimeSpan.FromSeconds(15);
     private static readonly HashSet<string> RelevantExtensions = new(StringComparer.OrdinalIgnoreCase)
     {
         ".cs", ".csproj", ".sln", ".slnx", ".ts", ".tsx", ".js", ".jsx", ".json",
@@ -34,10 +36,15 @@ public sealed class WorkspaceGraphMonitor : IAsyncDisposable
     private readonly SemaphoreSlim _startGate = new(1, 1);
     private readonly SemaphoreSlim _refreshGate = new(1, 1);
     private readonly object _stateGate = new();
+    private readonly ITimer _idleTimer;
     private TaskCompletionSource<long> _nextVersion = NewVersionSignal();
     private Task? _worker;
     private LiveArchitectureSnapshot? _current;
     private long _lastOverlayRead;
+    private long _lastDemandEnded;
+    private int _demandCount;
+    private bool _disposed;
+    private volatile bool _watching;
 
     /// <summary>
     /// Initializes a monitor for an absolute workspace root.
@@ -69,6 +76,8 @@ public sealed class WorkspaceGraphMonitor : IAsyncDisposable
         _watcher.Deleted += OnChanged;
         _watcher.Renamed += OnRenamed;
         _watcher.Error += OnWatcherError;
+        _idleTimer = timeProvider.CreateTimer(_ => _changes.Writer.TryWrite(IdleMarker), null,
+            Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
     }
 
     /// <summary>
@@ -77,22 +86,27 @@ public sealed class WorkspaceGraphMonitor : IAsyncDisposable
     public string WorkspaceRoot { get; }
 
     /// <summary>
-    /// Starts the initial projection and filesystem watcher once.
+    /// Starts the initial projection or refreshes the workspace after its watcher has been parked.
     /// </summary>
     /// <param name="cancellationToken">Signals that startup should stop.</param>
     public async Task StartAsync(CancellationToken cancellationToken)
     {
+        using var demand = EnterDemand();
+        await EnsureWatchingAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    private async Task EnsureWatchingAsync(CancellationToken cancellationToken)
+    {
         await _startGate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            if (_worker is not null)
-            {
-                return;
-            }
+            if (_watching) return;
 
-            _watcher.EnableRaisingEvents = true;
             try
             {
+                // Start receiving changes before refreshing so edits during the re-open are still reconciled.
+                _watching = true;
+                _watcher.EnableRaisingEvents = true;
                 await RefreshAsync(
                     [],
                     activityChanged: false,
@@ -101,10 +115,11 @@ public sealed class WorkspaceGraphMonitor : IAsyncDisposable
                     throwOnFailure: true,
                     cancellationToken)
                     .ConfigureAwait(false);
-                _worker = ProcessChangesAsync(_stopping.Token);
+                _worker ??= ProcessChangesAsync(_stopping.Token);
             }
             catch
             {
+                _watching = false;
                 _watcher.EnableRaisingEvents = false;
                 throw;
             }
@@ -122,7 +137,8 @@ public sealed class WorkspaceGraphMonitor : IAsyncDisposable
     /// <returns>The latest versioned snapshot.</returns>
     public async Task<LiveArchitectureSnapshot> GetCurrentAsync(CancellationToken cancellationToken)
     {
-        await StartAsync(cancellationToken).ConfigureAwait(false);
+        using var demand = EnterDemand();
+        await EnsureWatchingAsync(cancellationToken).ConfigureAwait(false);
         await RefreshLiveOverlaysIfChangedAsync(onlyWhenDue: false, cancellationToken).ConfigureAwait(false);
         lock (_stateGate)
         {
@@ -142,7 +158,8 @@ public sealed class WorkspaceGraphMonitor : IAsyncDisposable
         TimeSpan timeout,
         CancellationToken cancellationToken)
     {
-        await StartAsync(cancellationToken).ConfigureAwait(false);
+        using var demand = EnterDemand();
+        await EnsureWatchingAsync(cancellationToken).ConfigureAwait(false);
         var elapsed = Stopwatch.StartNew();
         while (true)
         {
@@ -190,6 +207,12 @@ public sealed class WorkspaceGraphMonitor : IAsyncDisposable
     /// <inheritdoc />
     public async ValueTask DisposeAsync()
     {
+        lock (_stateGate)
+        {
+            _disposed = true;
+            _watching = false;
+        }
+        await _idleTimer.DisposeAsync().ConfigureAwait(false);
         _watcher.EnableRaisingEvents = false;
         _stopping.Cancel();
         _changes.Writer.TryComplete();
@@ -214,6 +237,40 @@ public sealed class WorkspaceGraphMonitor : IAsyncDisposable
     private static TaskCompletionSource<long> NewVersionSignal() =>
         new(TaskCreationOptions.RunContinuationsAsynchronously);
 
+    private Demand EnterDemand()
+    {
+        lock (_stateGate)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            if (_demandCount++ == 0) _idleTimer.Change(Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
+        }
+        return new Demand(this);
+    }
+
+    private sealed class Demand(WorkspaceGraphMonitor owner) : IDisposable
+    {
+        public void Dispose()
+        {
+            lock (owner._stateGate)
+            {
+                if (--owner._demandCount != 0 || owner._disposed) return;
+                owner._lastDemandEnded = owner._timeProvider.GetTimestamp();
+                owner._idleTimer.Change(WatcherIdleGrace, Timeout.InfiniteTimeSpan);
+            }
+        }
+    }
+
+    private void ParkWhenUnused()
+    {
+        lock (_stateGate)
+        {
+            // A marker can already be queued when another reader acquires or releases demand.
+            if (!_watching || _demandCount != 0 || _timeProvider.GetElapsedTime(_lastDemandEnded) < WatcherIdleGrace) return;
+            _watching = false;
+            _watcher.EnableRaisingEvents = false;
+        }
+    }
+
     private void OnChanged(object sender, FileSystemEventArgs eventArgs) => QueuePath(eventArgs.FullPath);
 
     private void OnRenamed(object sender, RenamedEventArgs eventArgs)
@@ -227,6 +284,7 @@ public sealed class WorkspaceGraphMonitor : IAsyncDisposable
 
     private void QueuePath(string fullPath)
     {
+        if (!_watching) return;
         var relativePath = Path.GetRelativePath(WorkspaceRoot, fullPath).Replace('\\', '/');
         if (IsActivityEventPath(relativePath)
             || IsConversationPath(relativePath)
@@ -255,6 +313,8 @@ public sealed class WorkspaceGraphMonitor : IAsyncDisposable
             {
                 pendingPaths.Add(pendingPath);
             }
+            if (pendingPaths.Remove(IdleMarker)) ParkWhenUnused();
+            if (!_watching || pendingPaths.Count == 0) continue;
 
             var overlaysOnlyPending = pendingPaths.Count > 0
                 && pendingPaths.All(path => IsActivityEventPath(path) || IsConversationPath(path));
@@ -266,6 +326,8 @@ public sealed class WorkspaceGraphMonitor : IAsyncDisposable
             {
                 pendingPaths.Add(delayedPath);
             }
+            if (pendingPaths.Remove(IdleMarker)) ParkWhenUnused();
+            if (!_watching) continue;
 
             // CONSTRAINT: The channel is the ownership boundary for pending changes. Keeping a second
             // collection and clearing it after draining the channel can erase an event queued in between.

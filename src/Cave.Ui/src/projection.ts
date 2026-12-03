@@ -1,5 +1,6 @@
 import type {
   AgentNodeActivity,
+  ArchitectureGraph,
   ArchitectureNode,
   ArchitectureNodeKind,
   ArchitectureRelation,
@@ -55,6 +56,18 @@ const confidenceOrder: Record<EvidenceConfidence, number> = {
   AgentDeclared: 3,
 }
 
+export function architectureExcludedNodeIds(graph: ArchitectureGraph,
+  { hideTests, hideExternalPackages }: ProjectionOptions): ReadonlySet<string> {
+  const excludedIds = hideTests ? testProjectDescendants(graph.nodes) : new Set<string>()
+  if (hideTests) {
+    for (const packageId of testOnlyExternalPackageIds(graph, excludedIds)) excludedIds.add(packageId)
+  }
+  if (hideExternalPackages) {
+    for (const packageId of externalPackageDescendants(graph.nodes)) excludedIds.add(packageId)
+  }
+  return excludedIds
+}
+
 /**
  * Produces a presentation-only semantic projection without mutating the canonical snapshot.
  * Hidden descendants contribute their relations to the nearest visible ancestor.
@@ -65,17 +78,7 @@ export function projectArchitecture(
   options: ProjectionOptions = {},
 ): ArchitectureSnapshot {
   const nodesById = new Map(snapshot.graph.nodes.map((node) => [node.id, node]))
-  const excludedIds = options.hideTests ? testProjectDescendants(snapshot.graph.nodes) : new Set<string>()
-  if (options.hideTests) {
-    for (const packageId of testOnlyExternalPackageIds(snapshot, excludedIds)) {
-      excludedIds.add(packageId)
-    }
-  }
-  if (options.hideExternalPackages) {
-    for (const packageId of externalPackageDescendants(snapshot.graph.nodes)) {
-      excludedIds.add(packageId)
-    }
-  }
+  const excludedIds = architectureExcludedNodeIds(snapshot.graph, options)
   const expandedNodeIds = options.expandedNodeIds ?? new Set<string>()
   const revealedNodeIds = selectiveRevealClosure(
     options.revealedNodeIds ?? new Set<string>(),
@@ -396,12 +399,12 @@ function matchingNodeDescendants(
 }
 
 function testOnlyExternalPackageIds(
-  snapshot: ArchitectureSnapshot,
+  graph: ArchitectureGraph,
   excludedTestIds: ReadonlySet<string>,
 ): Set<string> {
-  const externalPackageIds = new Set(snapshot.graph.nodes.filter(isExternalPackage).map((node) => node.id))
+  const externalPackageIds = new Set(graph.nodes.filter(isExternalPackage).map((node) => node.id))
   const consumersByPackage = new Map<string, string[]>()
-  for (const relation of snapshot.graph.relations) {
+  for (const relation of graph.relations) {
     if (relation.kind !== 'ProjectReference' || !externalPackageIds.has(relation.targetId)) continue
     const consumers = consumersByPackage.get(relation.targetId) ?? []
     consumers.push(relation.sourceId)

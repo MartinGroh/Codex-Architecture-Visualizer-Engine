@@ -4,6 +4,7 @@ using System.Text.RegularExpressions;
 using System.Xml.Linq;
 using Cave.Application;
 using Cave.Domain;
+using Cave.Infrastructure.Git;
 
 namespace Cave.Infrastructure.CodeGraph;
 
@@ -85,7 +86,7 @@ public sealed class CodeGraphSemanticIndex : ISemanticIndex
             ?? throw new InvalidOperationException("CodeGraph returned an empty semantic payload.");
 
         return new SemanticIndexResult(
-            MapGraph(canonicalRoot, payload),
+            await MapGraphAsync(canonicalRoot, payload, cancellationToken).ConfigureAwait(false),
             new DirectoryInfo(canonicalRoot).Name,
             "codegraph-1.5.0",
             SnapshotSourceKind.CodeGraph,
@@ -112,11 +113,24 @@ public sealed class CodeGraphSemanticIndex : ISemanticIndex
         return startInfo;
     }
 
-    internal static ArchitectureGraph MapGraph(string workspaceRoot, CodeGraphPayload payload)
+    internal static async Task<ArchitectureGraph> MapGraphAsync(string workspaceRoot, CodeGraphPayload payload,
+        CancellationToken cancellationToken = default)
     {
-        var projects = DiscoverProjects(workspaceRoot);
+        var sourcePaths = await NativeGitCommand.ReadSourcePathsAsync(workspaceRoot, cancellationToken)
+            .ConfigureAwait(false);
+        bool IsRepositorySource(string path) => sourcePaths is null || sourcePaths.Contains(path.Replace('\\', '/'));
+
+        var projects = DiscoverProjects(workspaceRoot, IsRepositorySource);
         var packages = DiscoverNuGetPackages(projects);
         var nestedRepositoryBoundaries = EnumerateNestedRepositoryBoundaryPaths(workspaceRoot);
+        // Unity's supported read-only package manifests remain a separate external evidence source.
+        var externalRoots = projects.Where(project => project.Tags.Contains("source:external", StringComparer.Ordinal))
+            .Select(project => project.RelativePath).ToArray();
+        bool IncludesSource(string path) =>
+            !IsSourceUnderNestedRepositoryBoundary(path, nestedRepositoryBoundaries)
+            && (IsRepositorySource(path) || IsSourceUnderNestedRepositoryBoundary(path, externalRoots));
+
+        var graphSymbols = payload.Nodes.Where(node => IncludesSource(node.FilePath)).ToArray();
         var sourceDocumentation = new CSharpDocumentationSummaryReader(workspaceRoot);
         var nodes = new Dictionary<string, ArchitectureNode>(StringComparer.Ordinal);
         const string groupId = "group:workspace";
@@ -161,8 +175,7 @@ public sealed class CodeGraphSemanticIndex : ISemanticIndex
         }
 
         var rawToArchitecture = new Dictionary<string, string>(StringComparer.Ordinal);
-        foreach (var rawNode in payload.Nodes.Where(node => node.Kind == "namespace")
-            .Where(node => !IsSourceUnderNestedRepositoryBoundary(node.FilePath, nestedRepositoryBoundaries)))
+        foreach (var rawNode in graphSymbols.Where(node => node.Kind == "namespace"))
         {
             var project = FindProject(projects, rawNode.FilePath);
             var namespaceId = $"namespace:{project.Id}:{rawNode.Name}";
@@ -186,8 +199,7 @@ public sealed class CodeGraphSemanticIndex : ISemanticIndex
             .GroupBy(edge => edge.Target, StringComparer.Ordinal)
             .ToDictionary(group => group.Key, group => rawToArchitecture[group.First().Source], StringComparer.Ordinal);
 
-        var symbolDeclarations = payload.Nodes.Where(node => node.Kind != "namespace")
-            .Where(node => !IsSourceUnderNestedRepositoryBoundary(node.FilePath, nestedRepositoryBoundaries))
+        var symbolDeclarations = graphSymbols.Where(node => node.Kind != "namespace")
             .Select(node => new SymbolDeclaration(node, FindProject(projects, node.FilePath)))
             .GroupBy(CreateLogicalSymbolKey, StringComparer.Ordinal);
 
@@ -260,13 +272,18 @@ public sealed class CodeGraphSemanticIndex : ISemanticIndex
         semanticRelations.AddRange(MapNuGetPackageReferences(packages));
         semanticRelations.AddRange(MapHttpApiIntegrations(projects
             .Select(project => new HttpApiProject(project.Id, project.RootPath, project.Tags))
-            .ToArray()));
+            .ToArray(), path => IncludesSource(Path.GetRelativePath(workspaceRoot, path))));
         return ArchitectureGraph.Create(nodes.Values, semanticRelations);
     }
 
-    private static List<ProjectInfo> DiscoverProjects(string workspaceRoot)
+    private static List<ProjectInfo> DiscoverProjects(string workspaceRoot, Func<string, bool> isRepositorySource)
     {
         var projectFiles = EnumerateProjectManifestPaths(workspaceRoot)
+            .Where(path =>
+            {
+                var relative = Path.GetRelativePath(workspaceRoot, path).Replace('\\', '/');
+                return isRepositorySource(relative) || IsUnityPackageCacheManifest(relative);
+            })
             .OrderBy(path => path, StringComparer.OrdinalIgnoreCase)
             .ToArray();
 
@@ -344,14 +361,14 @@ public sealed class CodeGraphSemanticIndex : ISemanticIndex
                 Path.GetFullPath(workspaceRoot),
                 Path.GetFullPath(packagePath))
             .Replace('\\', '/');
-        var isUnityPackageCacheManifest =
-            Path.GetFileName(packagePath).Equals("package.json", StringComparison.OrdinalIgnoreCase)
-            && relativePath.StartsWith("Library/PackageCache/", StringComparison.OrdinalIgnoreCase);
-
-        return isUnityPackageCacheManifest
+        return IsUnityPackageCacheManifest(relativePath)
             ? ["unity", "project-type:unity-package", "package:unity", "source:external", "read-only"]
             : ["typescript", "project-type:typescript"];
     }
+
+    private static bool IsUnityPackageCacheManifest(string relativePath) =>
+        Path.GetFileName(relativePath).Equals("package.json", StringComparison.OrdinalIgnoreCase)
+        && relativePath.StartsWith("Library/PackageCache/", StringComparison.OrdinalIgnoreCase);
 
     internal static IReadOnlyList<string> EnumerateNestedRepositoryBoundaryPaths(string workspaceRoot)
     {
@@ -368,7 +385,7 @@ public sealed class CodeGraphSemanticIndex : ISemanticIndex
                     continue;
                 }
 
-                if (DefinesNestedRepositoryBoundary(child))
+                if (NativeGitCommand.HasWorktreeBoundary(child))
                 {
                     boundaries.Add(Path.GetRelativePath(workspaceRoot, child).Replace('\\', '/'));
                     continue;
@@ -408,17 +425,13 @@ public sealed class CodeGraphSemanticIndex : ISemanticIndex
             foreach (var child in Directory.EnumerateDirectories(directory))
             {
                 if (!IgnoredDirectoryNames.Contains(Path.GetFileName(child))
-                    && !(stopAtNestedRepositoryBoundaries && DefinesNestedRepositoryBoundary(child)))
+                    && !(stopAtNestedRepositoryBoundaries && NativeGitCommand.HasWorktreeBoundary(child)))
                 {
                     pending.Push(child);
                 }
             }
         }
     }
-
-    private static bool DefinesNestedRepositoryBoundary(string directory) =>
-        Directory.Exists(Path.Combine(directory, ".git"))
-        || File.Exists(Path.Combine(directory, ".git"));
 
     private static string CreateLogicalSymbolKey(SymbolDeclaration declaration) =>
         declaration.Node.Language.Equals("csharp", StringComparison.OrdinalIgnoreCase)
@@ -550,18 +563,18 @@ public sealed class CodeGraphSemanticIndex : ISemanticIndex
     }
 
     internal static IReadOnlyList<ArchitectureRelation> MapHttpApiIntegrations(
-        IReadOnlyList<HttpApiProject> projects)
+        IReadOnlyList<HttpApiProject> projects, Func<string, bool>? includesSource = null)
     {
         ArgumentNullException.ThrowIfNull(projects);
 
         var consumers = projects
             .Where(project => project.Tags.Contains("project-type:typescript", StringComparer.OrdinalIgnoreCase))
-            .Select(project => (Project: project, Routes: ReadHttpApiRoutes(project.RootPath, isProvider: false)))
+            .Select(project => (Project: project, Routes: ReadHttpApiRoutes(project.RootPath, isProvider: false, includesSource)))
             .Where(item => item.Routes.Count > 0)
             .ToArray();
         var providers = projects
             .Where(project => project.Tags.Contains("protocol:rest", StringComparer.OrdinalIgnoreCase))
-            .Select(project => (Project: project, Routes: ReadHttpApiRoutes(project.RootPath, isProvider: true)))
+            .Select(project => (Project: project, Routes: ReadHttpApiRoutes(project.RootPath, isProvider: true, includesSource)))
             .Where(item => item.Routes.Count > 0)
             .ToArray();
         var relations = new List<ArchitectureRelation>();
@@ -592,7 +605,7 @@ public sealed class CodeGraphSemanticIndex : ISemanticIndex
         return relations;
     }
 
-    private static HashSet<string> ReadHttpApiRoutes(string projectRoot, bool isProvider)
+    private static HashSet<string> ReadHttpApiRoutes(string projectRoot, bool isProvider, Func<string, bool>? includesSource)
     {
         var extensions = isProvider
             ? new HashSet<string>([".cs"], StringComparer.OrdinalIgnoreCase)
@@ -602,7 +615,8 @@ public sealed class CodeGraphSemanticIndex : ISemanticIndex
 
         foreach (var path in EnumerateWorkspaceFiles(projectRoot)
             .Where(path => extensions.Contains(Path.GetExtension(path)))
-            .Where(path => isProvider || !IsTypeScriptTestSource(path)))
+            .Where(path => isProvider || !IsTypeScriptTestSource(path))
+            .Where(path => includesSource?.Invoke(path) is not false))
         {
             foreach (Match match in pattern.Matches(File.ReadAllText(path)))
             {

@@ -11,6 +11,54 @@ afterEach(() => {
 })
 
 describe('AgentChatContent', () => {
+  it('reads a browser completion title only from an intact standalone progress directive', () => {
+    const text = '::browser-complete{title="Opened and followed CAVE Test"}'
+    const artifacts: [] = []
+    const url = () => ''
+    const { rerender, container } = render(<AgentChatContent text={text} artifacts={artifacts} artifactUrl={url} isProgress />)
+    expect(container.textContent).toBe('Opened and followed CAVE Test')
+    for (const literal of ['For example: ' + text, '`' + text + '`',
+      '::browser-complete{title="Opened" future="keep me"}']) {
+      rerender(<AgentChatContent text={literal} artifacts={artifacts} artifactUrl={url} isProgress />)
+      expect(container.textContent).toContain('::browser-complete')
+    }
+    rerender(<AgentChatContent text={text} artifacts={artifacts} artifactUrl={url} isUserPrompt />)
+    expect(container.textContent).toContain('::browser-complete')
+  })
+
+  it('presents selected and freeform question answers in the bubble and the full reader', () => {
+    Object.assign(HTMLDialogElement.prototype, {
+      showModal(this: HTMLDialogElement) { this.open = true },
+      close(this: HTMLDialogElement) { this.open = false },
+    })
+    const freeform = 'The selected scope applies. '.repeat(28) + 'End of freeform answer.'
+    const text = '<send_user_message_question_reply>\n' + JSON.stringify([
+      { questionItemId: '["request_user_input_async","call_private",0]', question: 'Which build?', answer: 'Viewer only' },
+      { questionItemId: 'private-next', question: 'Anything else?', answer: freeform },
+    ]) + '\n</send_user_message_question_reply>'
+    const { container } = render(<AgentChatContent text={text} artifacts={[]} artifactUrl={() => ''} isUserPrompt />)
+    expect(screen.getByText('Which build?').nextElementSibling?.textContent).toBe('Viewer only')
+    expect(screen.getByText('Anything else?').nextElementSibling?.textContent).toContain('The selected scope applies.')
+    expect(container.textContent).not.toMatch(/send_user_message|questionItemId|call_private/)
+
+    fireEvent.click(screen.getByRole('button', { name: 'Read full question reply' }))
+    const reader = within(screen.getByRole('dialog', { name: /question reply/i }))
+    expect(reader.getByText('Anything else?').nextElementSibling?.textContent).toBe(freeform)
+    expect(reader.getByText('Which build?').nextElementSibling?.textContent).toBe('Viewer only')
+    expect(container.textContent).not.toMatch(/send_user_message|questionItemId|call_private/)
+  })
+
+  it('keeps ordinary text and malformed wrappers readable', () => {
+    const malformed = '<send_user_message_question_reply>My literal answer</send_user_message_question_reply>'
+    const ordinary = 'I pasted this: ' + malformed
+    const { rerender, container } = render(<AgentChatContent text={malformed} artifacts={[]} artifactUrl={() => ''} isUserPrompt />)
+    expect(container.textContent).toContain('My literal answer')
+    expect(container.querySelector('.agent-chat-question-replies')).toBeNull()
+    rerender(<AgentChatContent text={ordinary} artifacts={[]} artifactUrl={() => ''} isUserPrompt />)
+    expect(container.textContent).toContain('I pasted this:')
+    expect(container.textContent).toContain('My literal answer')
+  })
+
   it('uses the artifact endpoint for supported rasters and never loads Markdown images', () => {
     const artifactUrl = vi.fn((id: string) => `/api/chat-artifacts/${id}`)
     render(<AgentChatContent text="**Screenshot** ![Other image](https://example.invalid/unshared.png)" artifacts={[

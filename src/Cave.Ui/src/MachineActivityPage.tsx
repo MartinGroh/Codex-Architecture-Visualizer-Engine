@@ -3,10 +3,16 @@ import { AgentFlowGraph } from './AgentFlowGraph'
 import { AgentFlowCompact } from './AgentFlowCompact'
 import { AgentWall } from './AgentWall'
 import { ActiveChats } from './ActiveChats'
-import { agentDisplayName, agentFocusLabel } from './agentIdentity'
-import { useEffect, useId, useMemo, useState } from 'react'
+import { AgentFollowList } from './AgentFollowList'
+import { ChatSearch, useChatSearch } from './ChatSearch'
+import type { ChatRoute } from './chatDirectory'
+import { ActivityCaptureEmpty } from './ActivityCaptureStatus'
+import { UnavailableDetail } from './ActivityDetailStatus'
+import { agentChatName, agentDisplayName, agentFocusLabel, distinguishingId, isGenericAgentChatName } from './agentIdentity'
+import { useCallback, useEffect, useId, useMemo, useRef, useState, type MouseEvent } from 'react'
 import {
   Activity,
+  ArrowLeft,
   Bot,
   Check,
   CircleAlert,
@@ -18,6 +24,7 @@ import {
   MessageSquare,
   RefreshCw,
   Route,
+  Star,
 } from 'lucide-react'
 import { AgentAvatar } from './AgentAvatar'
 import { AgentModelLabel } from './AgentModel'
@@ -26,6 +33,7 @@ import { connectArchitectureFeed } from './api'
 import { LongText } from './LongText'
 import { getLongTextExcerpt } from './longTextPreview'
 import { MachinePageFrame } from './MachinePageFrame'
+import { isPlainActivityClick, machineActivityParams, wallLightParam, wallSubagentParam, type MachineActivityDetail, type MachineActivityView } from './machineActivityRoute'
 import {
   buildMachineActivityTimelines,
   agentHistoryMilestones,
@@ -33,21 +41,98 @@ import {
   type MachineActivityLane,
   type MachineActivityProjectTimeline,
 } from './machineActivityTimeline'
-import type { LiveArchitectureSnapshot, WorkspaceOverview } from './types'
+import type { AgentActivity, LiveArchitectureSnapshot, WorkspaceOverview } from './types'
+import { useAgentFlowLight } from './useAgentFlowLight'
 import { useWorkspaceOverview } from './useWorkspaceOverview'
+import { useVisibleClock } from './useVisibleClock'
+import './AgentFollowList.css'
 
 const clockRefreshMs = 1_000
 const machineActivityLayoutKey = 'cave.machine-activity.layout'
 type MachineActivityLayout = 'grid' | 'list'
-type MachineActivityView = 'timeline' | 'compact' | 'graph' | 'wall' | 'chats'
-type WallSelection = { workspaceId: string; taskId: string }
 const machineActivityViewKey = 'cave.machine-activity.view'
 
+function readFollowReturnTarget(state: unknown): ChatRoute | null {
+  if (!state || typeof state !== 'object' || !('caveFollowReturnTarget' in state)) return null
+  const target = state.caveFollowReturnTarget
+  if (!target || typeof target !== 'object' || !('workspaceId' in target) || !('taskId' in target)
+    || typeof target.workspaceId !== 'string' || typeof target.taskId !== 'string') return null
+  return { workspaceId: target.workspaceId, taskId: target.taskId }
+}
+
+function readFollowReturnProject(state: unknown): string | null {
+  return state && typeof state === 'object' && 'caveFollowReturnProject' in state && typeof state.caveFollowReturnProject === 'string'
+    ? state.caveFollowReturnProject : null
+}
+
+interface WallParticipant extends ChatRoute { participantId: string }
+
+function readWallParticipant(state: unknown): WallParticipant | null {
+  if (!state || typeof state !== 'object' || !('caveWallParticipant' in state)) return null
+  const saved = state.caveWallParticipant
+  if (!saved || typeof saved !== 'object' || !('workspaceId' in saved) || !('taskId' in saved) || !('participantId' in saved)
+    || typeof saved.workspaceId !== 'string' || typeof saved.taskId !== 'string' || typeof saved.participantId !== 'string') return null
+  return { workspaceId: saved.workspaceId, taskId: saved.taskId, participantId: saved.participantId }
+}
+
+function wallChoice(workspaceId: string, workspaceName: string, taskId: string,
+  agent: Pick<AgentActivity, 'agentType' | 'displayName' | 'isSubagent' | 'startedAtUtc' | 'summary'>,
+  timeline?: MachineActivityProjectTimeline) {
+  const name = agentChatName(agent)
+  return {
+    key: `${workspaceId}:${taskId}`, workspaceId, taskId, timeline,
+    label: [workspaceName, isGenericAgentChatName(name) ? null : name,
+      formatClock(agent.startedAtUtc), agent.summary?.slice(0, 80)].filter(Boolean).join(' · '),
+  }
+}
+
 /** Shows the current work streams across every active machine workspace. */
-export function MachineActivityPage() {
-  const { workspaces, diagnostics, error, isLoading, refresh } = useWorkspaceOverview()
-  const requestedWorkspaceId = new URLSearchParams(window.location.search).get('workspace')
-  const requestedAgentId = new URLSearchParams(window.location.search).get('agent')
+export function MachineActivityPage({ phoneHome = false }: { phoneHome?: boolean }) {
+  const [followReturnTarget, setFollowReturnTarget] = useState(() => readFollowReturnTarget(window.history.state))
+  const [followReturnProject, setFollowReturnProject] = useState(() => readFollowReturnProject(window.history.state))
+  const onFollowReturnHandled = useCallback(() => {
+    setFollowReturnTarget(null)
+    setFollowReturnProject(null)
+  }, [])
+  const [wallParticipant, setWallParticipant] = useState(() => readWallParticipant(window.history.state))
+  const [chatArrival, setChatArrival] = useState<{ trigger: Element | null } | null>(null)
+  const [chatToolsContainer, setChatToolsContainer] = useState<HTMLDivElement | null>(null)
+  const [route, setRoute] = useState(() => new URLSearchParams(phoneHome ? 'view=follow' : window.location.search))
+  useEffect(() => {
+    const restore = (event: PopStateEvent) => {
+      setFollowReturnTarget(readFollowReturnTarget(event.state))
+      setFollowReturnProject(readFollowReturnProject(event.state))
+      setWallParticipant(readWallParticipant(event.state))
+      setChatArrival(null)
+      setRoute(new URLSearchParams(window.location.search))
+    }
+    window.addEventListener('popstate', restore)
+    return () => window.removeEventListener('popstate', restore)
+  }, [])
+  useEffect(() => {
+    if (phoneHome && window.location.pathname === '/' && window.location.search === '') {
+      window.history.replaceState(null, '', '/activity?view=follow')
+    }
+  }, [phoneHome])
+  const requestedWorkspaceId = route.get('workspace')
+  const requestedAgentId = requestedWorkspaceId ? route.get('agent') : null
+  const requestedTaskId = requestedWorkspaceId ? route.get('task') : null
+  const view = readMachineActivityView(route)
+  const follow = view === 'follow'
+  const wallSubagent = view === 'wall' && requestedTaskId ? route.get(wallSubagentParam) : null
+  const lightWall = view === 'wall' && Boolean(requestedTaskId && (wallSubagent || route.get(wallLightParam) === '1'))
+  const wallOrigin: unknown = lightWall ? window.history.state?.caveDetailOrigin : null
+  const wallFromChats = typeof wallOrigin === 'string' && readMachineActivityView(new URLSearchParams(wallOrigin)) === 'chats'
+  const wallLightProject = lightWall ? requestedWorkspaceId : null
+  const wallLightRead = useAgentFlowLight(wallLightProject ? [wallLightProject] : [], { preserveActiveAncestry: true })[wallLightProject ?? '']
+  const wallLight = wallLightRead?.snapshot?.sourceStatus === 'Ready' ? wallLightRead.snapshot : null
+  const { workspaces, diagnostics, error, isLoading, refresh } = useWorkspaceOverview({
+    pauseRecurring: (follow || view === 'chats') && requestedTaskId !== null,
+  })
+  const selectedWorkspace = workspaces.find((workspace) => workspace.workspaceId === requestedWorkspaceId)
+  const { query, setQuery, matches: matchesChat } = useChatSearch(view)
+  const starredOnly = follow && route.get('starred') === '1'
+  const starredFilter = useRef<HTMLButtonElement>(null)
   const activeWorkspaces = useMemo(() => workspaces.filter((workspace) => (
     workspace.isAvailable && workspace.activeAgentCount > 0
   )), [workspaces])
@@ -61,10 +146,9 @@ export function MachineActivityPage() {
   const [retainedWorkspaceIds, setRetainedWorkspaceIds] = useState<string[]>([])
   const [updates, setUpdates] = useState<Record<string, LiveArchitectureSnapshot>>({})
   const [feedErrors, setFeedErrors] = useState<Record<string, string>>({})
+  const feeds = useRef(new Map<string, { transport: 'events' | 'poll'; disconnect: () => void }>())
   const [dismissedAgents, setDismissedAgents] = useState<string[]>([])
   const [layout, setLayout] = useState<MachineActivityLayout>(readMachineActivityLayout)
-  const [view, setView] = useState(readMachineActivityView)
-  const [wallSelection, setWallSelection] = useState<WallSelection | null>(null)
   const [nowMs, setNowMs] = useState(Date.now)
 
   useEffect(() => {
@@ -82,7 +166,6 @@ export function MachineActivityPage() {
     () => appendWorkspaceIds(retainedWorkspaceIds, activeWorkspaceIdList),
     [activeWorkspaceIdList, retainedWorkspaceIds],
   )
-  const visibleWorkspaceIds = visibleWorkspaceIdList.join('|')
   const visibleWorkspaces = useMemo(() => {
     const workspacesById = new Map(workspaces.map((workspace) => [workspace.workspaceId, workspace]))
     return visibleWorkspaceIdList.flatMap((workspaceId) => {
@@ -90,33 +173,54 @@ export function MachineActivityPage() {
       return workspace?.isAvailable === true ? [workspace] : []
     })
   }, [visibleWorkspaceIdList, workspaces])
+  // Follow, exact Chats and the subagent shortcut have scoped reads independent of the graph.
+  const scopedGraph = requestedWorkspaceId !== null
+  const feedTransport = scopedGraph ? 'events' : 'poll'
+  const visibleWorkspaceIds = follow || lightWall || (view === 'chats' && requestedTaskId) ? ''
+    : scopedGraph ? selectedWorkspace?.isAvailable ? selectedWorkspace.workspaceId : ''
+    : visibleWorkspaces.map(({ workspaceId }) => workspaceId).join('|')
 
   useEffect(() => {
-    const workspaceIds = visibleWorkspaceIds.length === 0 ? [] : visibleWorkspaceIds.split('|')
-    let disposed = false
-    const disconnectors: Array<() => void> = []
+    const active = feeds.current
+    return () => {
+      for (const feed of active.values()) feed.disconnect()
+      active.clear()
+    }
+  }, [])
+
+  useEffect(() => {
+    const workspaceIds = new Set(visibleWorkspaceIds ? visibleWorkspaceIds.split('|') : [])
+    const active = feeds.current
+    for (const [id, feed] of active) {
+      if (workspaceIds.has(id) && feed.transport === feedTransport) continue
+      feed.disconnect()
+      active.delete(id)
+    }
 
     for (const workspaceId of workspaceIds) {
+      if (active.has(workspaceId)) continue
+      let disposed = false
+      let disconnect: (() => void) | undefined
+      active.set(workspaceId, { transport: feedTransport, disconnect: () => { disposed = true; disconnect?.() } })
+      const clearError = () => setFeedErrors((current) => disposed ? current : omitWorkspace(current, workspaceId))
       void connectArchitectureFeed(
         (update) => {
           if (disposed) return
           setNowMs(Date.now())
-          setUpdates((current) => ({ ...current, [workspaceId]: update }))
-          setFeedErrors((current) => {
-            if (!(workspaceId in current)) return current
-            const next = { ...current }
-            delete next[workspaceId]
-            return next
-          })
+          setUpdates((current) => disposed ? current : { ...current, [workspaceId]: update })
+          clearError()
         },
         (reason) => {
           if (!disposed) setFeedErrors((current) => ({ ...current, [workspaceId]: reason.message }))
         },
-        () => undefined,
+        ({ status }) => { if (status === 'Connected') clearError() },
         workspaceId,
-      ).then((disconnect) => {
-        if (disposed) disconnect()
-        else disconnectors.push(disconnect)
+        undefined,
+        undefined,
+        feedTransport,
+      ).then((stop) => {
+        if (disposed) stop()
+        else disconnect = stop
       }).catch((reason: unknown) => {
         if (!disposed) setFeedErrors((current) => ({
           ...current,
@@ -125,48 +229,29 @@ export function MachineActivityPage() {
       })
     }
 
-    return () => {
-      disposed = true
-      for (const disconnect of disconnectors) disconnect()
-    }
-  }, [visibleWorkspaceIds])
+  }, [visibleWorkspaceIds, feedTransport])
 
   const sources = useMemo(() => visibleWorkspaces.flatMap((workspace) => {
     const latestUpdate = updates[workspace.workspaceId]
     return latestUpdate === undefined ? [] : [{ workspace, update: latestUpdate }]
   }), [updates, visibleWorkspaces])
-  const hasTimelineSources = sources.length > 0
-  useEffect(() => {
-    if (!hasTimelineSources) return
-    let interval: number | undefined
-    const scheduleClock = () => {
-      window.clearInterval(interval)
-      if (document.hidden) return
-      interval = window.setInterval(() => setNowMs(Date.now()), clockRefreshMs)
-    }
-    const updateVisibility = () => {
-      if (!document.hidden) setNowMs(Date.now())
-      scheduleClock()
-    }
-    scheduleClock()
-    document.addEventListener('visibilitychange', updateVisibility)
-    return () => {
-      document.removeEventListener('visibilitychange', updateVisibility)
-      window.clearInterval(interval)
-    }
-  }, [hasTimelineSources])
+  const hasTimelineSources = follow || sources.length > 0
+  useVisibleClock(setNowMs, hasTimelineSources ? follow ? 5_000 : clockRefreshMs : null)
   const timelines = useMemo(
-    () => buildMachineActivityTimelines(sources, nowMs),
-    [nowMs, sources],
+    () => follow || lightWall ? [] : buildMachineActivityTimelines(sources, nowMs),
+    [follow, lightWall, nowMs, sources],
   )
   const displayWorkspaces = visibleWorkspaces.filter((workspace) =>
     (requestedWorkspaceId === null || requestedWorkspaceId === workspace.workspaceId)
-    && (workspace.activeAgentCount > 0 || timelines.some((item) => item.workspace.workspaceId === workspace.workspaceId)))
-  const activeAgentCount = activeWorkspaces.reduce(
+    && (workspace.activeAgentCount > 0 || timelines.some((item) => item.workspace.workspaceId === workspace.workspaceId)
+      || (requestedAgentId !== null && updates[workspace.workspaceId] === undefined && !feedErrors[workspace.workspaceId])))
+  const countedWorkspaces = requestedWorkspaceId === null ? activeWorkspaces
+    : activeWorkspaces.filter((workspace) => workspace.workspaceId === requestedWorkspaceId)
+  const activeAgentCount = countedWorkspaces.reduce(
     (total, workspace) => total + workspace.activeAgentCount,
     0,
   )
-  const activeSubagentCount = activeWorkspaces.reduce(
+  const activeSubagentCount = countedWorkspaces.reduce(
     (total, workspace) => total + workspace.activeSubagentCount,
     0,
   )
@@ -186,98 +271,231 @@ export function MachineActivityPage() {
     }
   }
 
+  const commitRoute = (params: URLSearchParams, prior: string | null, replace = false) => {
+    if (params.toString() === route.toString()) return
+    const nextView = params.get('view')
+    setChatArrival((nextView === 'follow' || nextView === 'chats') && params.has('workspace') && params.has('task')
+      ? { trigger: document.activeElement } : null)
+    window.history[replace ? 'replaceState' : 'pushState'](prior !== null ? { caveDetailOrigin: prior } : null,
+      '', '/activity?' + params.toString())
+    setFollowReturnTarget(null)
+    setFollowReturnProject(null)
+    setWallParticipant(null)
+    setRoute(params)
+  }
+  const onArrivalReady = chatArrival ? (heading: HTMLHeadingElement) => {
+    setChatArrival(null)
+    const active = document.activeElement
+    if (!active || active === document.body || active === chatArrival.trigger) heading.focus()
+  } : undefined
+  const navigate = (nextView: MachineActivityView, workspaceId: string | null,
+    detail?: MachineActivityDetail, replace = false, nextStarred = starredOnly) => {
+    const params = machineActivityParams(nextView, workspaceId, detail, nextStarred)
+    const prior = detail ? window.history.state?.caveDetailOrigin ?? window.location.search : null
+    commitRoute(params, prior, replace)
+  }
+  const clearDetail = () => {
+    if (wallFromChats) { window.history.back(); return }
+    if (lightWall) { navigate('follow', requestedWorkspaceId, undefined, true); return }
+    const prior: unknown = window.history.state?.caveDetailOrigin
+    if (typeof prior === 'string') {
+      if (follow) { window.history.back(); return }
+      const origin = new URLSearchParams(prior)
+      if (readMachineActivityView(origin) === view && !origin.has('task') && !origin.has('agent')) {
+        window.history.replaceState(null, '', '/activity' + prior)
+        setWallParticipant(null)
+        setRoute(origin)
+        return
+      }
+    }
+    navigate(view, requestedWorkspaceId, undefined, true)
+  }
   const selectView = (nextView: MachineActivityView) => {
-    setView(nextView)
-    const url = new URL(window.location.href)
-    url.pathname = '/activity'
-    url.searchParams.set('view', nextView)
-    window.history.replaceState(null, '', url)
+    const taskId = (view === 'chats' || view === 'wall') && (nextView === 'chats' || nextView === 'wall') ? requestedTaskId : null
+    if (nextView !== view) navigate(nextView, requestedWorkspaceId, taskId ? { kind: 'task', id: taskId } : undefined)
     try { window.localStorage.setItem(machineActivityViewKey, nextView) } catch { /* Optional preference. */ }
   }
-
-  const switchToWall = (selection: WallSelection | null) => {
-    setWallSelection(selection)
-    selectView('wall')
-  }
-  const wallChoices = view === 'wall' ? timelines.flatMap((timeline) =>
+  const wallChoices = wallLight ? wallLight.agents.filter((agent) => !agent.isSubagent && !agent.parentAgentId && agent.evidence === 'Observed')
+    .map((agent) => wallChoice(wallLight.workspaceId, wallLight.workspaceName, agent.agentId, {
+      ...agent, summary: agent.lastObservedActivity ?? (agent.summaryEvidence === 'Observed' ? agent.summary : null),
+    })) : view === 'wall' ? timelines.flatMap((timeline) =>
     requestedWorkspaceId !== null && requestedWorkspaceId !== timeline.workspace.workspaceId ? []
       : timeline.lanes.filter(({ agent }) => !agent.isSubagent && agent.hasObservedActivity && agent.publicId)
-      .map((root) => ({
-        key: timeline.workspace.workspaceId + ':' + root.agent.publicId,
-        workspaceId: timeline.workspace.workspaceId,
-        taskId: root.agent.publicId!,
-        root,
-        timeline,
-      }))) : []
-  const selectedWall = wallSelection
-    ? wallChoices.find((choice) => choice.workspaceId === wallSelection.workspaceId && choice.taskId === wallSelection.taskId)
-    : wallChoices.length === 1 ? wallChoices[0] : undefined
-  if (!wallSelection && selectedWall) {
-    setWallSelection({ workspaceId: selectedWall.workspaceId, taskId: selectedWall.taskId })
+      .map(({ agent }) => wallChoice(timeline.workspace.workspaceId, timeline.workspace.name, agent.publicId!, agent, timeline))) : []
+  const wallLabelGroups = new Map<string, typeof wallChoices>()
+  for (const choice of wallChoices) {
+    const group = wallLabelGroups.get(choice.label)
+    if (group) group.push(choice)
+    else wallLabelGroups.set(choice.label, [choice])
   }
-  const wallLanes = selectedWall?.timeline.lanes.filter((lane) =>
-    observedTaskRoot(selectedWall.timeline.lanes, lane.agent.agentId)?.agent.publicId === selectedWall.taskId) ?? []
-  const focusedCanvas = view === 'chats' || view === 'wall' || view === 'graph' && displayWorkspaces.length === 1
-  return (
-    <MachinePageFrame className={`machine-activity-page${focusedCanvas ? ' machine-activity-page--focused' : ''}${view === 'chats' ? ' machine-activity-page--chats' : ''}`}>
-      <section className="dashboard-content machine-activity-content">
-        <div className="machine-activity-overview">
-          <div className="machine-activity-heading">
-            <h1>Agent flow</h1>
-            <div className="machine-activity-heading__actions">
-              <label className="machine-activity-project-select">
-                <select aria-label="Project" value={requestedWorkspaceId ?? ''} onChange={(event) => {
-                  const params = new URLSearchParams({ view })
-                  if (event.target.value) params.set('workspace', event.target.value)
-                  window.location.href = '/activity?' + params.toString()
-                }}>
-                  <option value="">All active projects</option>
-                  {workspaces.filter((workspace) => workspace.isAvailable).map((workspace) =>
-                    <option key={workspace.workspaceId} value={workspace.workspaceId}>{workspace.name}</option>)}
-                </select>
-              </label>
-              <div className="machine-activity-layout-toggle" role="group" aria-label="Agent flow view">
-                <button type="button" aria-pressed={view === 'graph'} className={view === 'graph' ? 'is-active' : ''} onClick={() => selectView('graph')}><Route size={14} /> Graph</button>
-                <button type="button" aria-pressed={view === 'wall'} className={view === 'wall' ? 'is-active' : ''} onClick={() => switchToWall(null)}><LayoutGrid size={14} /> Wall</button>
-                <button type="button" aria-pressed={view === 'chats'} className={view === 'chats' ? 'is-active' : ''} onClick={() => selectView('chats')}><MessageSquare size={14} /> Chats</button>
-                <button type="button" aria-pressed={view === 'timeline'} className={view === 'timeline' ? 'is-active' : ''} onClick={() => selectView('timeline')}><Route size={14} /> Timeline</button>
-                <button type="button" aria-pressed={view === 'compact'} className={view === 'compact' ? 'is-active' : ''} onClick={() => selectView('compact')}><List size={14} /> Compact</button>
-              </div>
-              {displayWorkspaces.length > 1 && (view === 'timeline' || view === 'compact') && <div className="machine-activity-layout-toggle" role="group" aria-label="Project layout">
-                <button
-                  type="button"
-                  className={layout === 'grid' ? 'is-active' : ''}
-                  aria-pressed={layout === 'grid'}
-                  onClick={() => selectLayout('grid')}
-                  title="Show projects side by side"
-                >
-                  <LayoutGrid size={14} /> Grid
-                </button>
-                <button
-                  type="button"
-                  className={layout === 'list' ? 'is-active' : ''}
-                  aria-pressed={layout === 'list'}
-                  onClick={() => selectLayout('list')}
-                  title="Show projects in one column"
-                >
-                  <List size={14} /> List
-                </button>
-              </div>}
-              <button type="button" aria-label="Refresh" title="Refresh" onClick={() => void refresh()} disabled={isLoading}>
-                <RefreshCw size={15} className={isLoading ? 'is-spinning' : ''} /> Refresh
+  const wallOptions = wallChoices.map((choice) => {
+    const peers = wallLabelGroups.get(choice.label)?.filter((peer) => peer.key !== choice.key) ?? []
+    if (!peers.length) return choice
+    const prettyTask = distinguishingId(choice.taskId, peers.filter((peer) => peer.taskId !== choice.taskId).map((peer) => peer.taskId))
+    const sameTask = peers.filter((peer) => peer.taskId === choice.taskId)
+    const context = sameTask.length > 0 ? ` · ${distinguishingId(choice.workspaceId, sameTask.map((peer) => peer.workspaceId))}` : ''
+    return { ...choice, label: `${choice.label} · Chat ${prettyTask}${context}` }
+  })
+  const selectedWall = requestedTaskId
+    ? wallChoices.find((choice) => choice.workspaceId === requestedWorkspaceId && choice.taskId === requestedTaskId)
+    : wallChoices.length === 1 ? wallChoices[0] : undefined
+  const wallRoute = requestedTaskId && requestedWorkspaceId ? { taskId: requestedTaskId, workspaceId: requestedWorkspaceId } : selectedWall
+  const wallChoiceKey = wallRoute ? `${wallRoute.workspaceId}:${wallRoute.taskId}` : ''
+  const rememberedWallParticipant = wallParticipant && wallParticipant.workspaceId === wallRoute?.workspaceId
+    && wallParticipant.taskId === wallRoute.taskId ? wallParticipant.participantId : null
+  const selectWallParticipant = (participantId: string) => {
+    if (!wallRoute) return
+    const selection = { workspaceId: wallRoute.workspaceId, taskId: wallRoute.taskId, participantId }
+    window.history.replaceState({ ...window.history.state, caveWallParticipant: selection }, '')
+    setWallParticipant(selection)
+  }
+  const detailPending = requestedWorkspaceId !== null
+    && (isLoading || selectedWorkspace?.isAvailable === true && !updates[requestedWorkspaceId] && !feedErrors[requestedWorkspaceId])
+  const emptyActivity = selectedWorkspace && error === null
+    ? <div className="dashboard-empty machine-activity-empty" role="status">
+        <Clock3 size={26} aria-hidden="true" />
+        <strong>No current activity for {selectedWorkspace.name}</strong>
+        <a href={`/?workspace=${encodeURIComponent(selectedWorkspace.workspaceId)}`}>Open architecture</a>
+      </div>
+    : <ActivityCaptureEmpty canCheck={error === null} />
+  const selectedWallTimeline = selectedWall?.timeline
+  const wallLanes = selectedWallTimeline?.lanes.filter((lane) =>
+    observedTaskRoot(selectedWallTimeline.lanes, lane.agent.agentId)?.agent.publicId === selectedWall?.taskId) ?? []
+  const scopedSources = sources.filter(({ workspace }) => requestedWorkspaceId === null || requestedWorkspaceId === workspace.workspaceId)
+  const pendingChatWorkspaces = new Set(visibleWorkspaces.filter(({ workspaceId }) =>
+    !updates[workspaceId] && !feedErrors[workspaceId]).map(({ workspaceId }) => workspaceId))
+  const projectEvidence = view !== 'chats' || requestedWorkspaceId !== null ? null
+    : visibleWorkspaces.some(({ workspaceId }) => feedErrors[workspaceId] || updates[workspaceId]?.refreshError) ? 'Unavailable'
+    : isLoading || visibleWorkspaces.some(({ workspaceId }) => !updates[workspaceId]) ? 'Checking' : null
+  const chatDetail = (follow || view === 'chats' || view === 'wall') && requestedTaskId
+    ? { kind: 'task' as const, id: requestedTaskId } : undefined
+  const otherView = follow ? chatDetail ? 'chats' : 'graph' : 'follow'
+  const otherRoute = machineActivityParams(otherView, requestedWorkspaceId, chatDetail)
+  const otherViewLink = {
+    href: '/activity?' + otherRoute,
+    onClick: (event: MouseEvent<HTMLAnchorElement>) => {
+      if (!isPlainActivityClick(event)) return
+      event.preventDefault()
+      // A view handoff opens an independent destination, so its detail closes to its own list.
+      commitRoute(otherRoute, null)
+    },
+  }
+  if (follow) {
+    const selectProject = (workspaceId: string | null) => navigate('follow', workspaceId)
+    return <MachinePageFrame fullViewLink={otherViewLink}
+      className={`machine-activity-page agent-follow-page${requestedTaskId ? ' agent-follow-page--detail' : ''}`}>
+      <section className="dashboard-content agent-follow-content">
+        {requestedTaskId ? <>
+          <button className="agent-follow-back" type="button" onClick={clearDetail}><ArrowLeft size={18} aria-hidden="true" /> Back to agents</button>
+          <ActiveChats focused sources={scopedSources} nowMs={nowMs} workspaceId={requestedWorkspaceId}
+            projectName={selectedWorkspace?.name} selectedTaskId={requestedTaskId} onClear={clearDetail} onArrivalReady={onArrivalReady}
+            onOpenSubagents={(params) => commitRoute(params, null)} />
+        </> : <>
+          <header className="agent-follow-heading">
+            <h1>Follow agents</h1>
+            <div className="agent-follow-heading__actions">
+              <label><span>Project</span><select value={requestedWorkspaceId ?? ''} onChange={(event) => selectProject(event.target.value || null)}>
+                <option value="">All projects</option>
+                {requestedWorkspaceId && !selectedWorkspace?.isAvailable && <option value={requestedWorkspaceId} disabled>Project unavailable</option>}
+                {workspaces.filter((workspace) => workspace.isAvailable).map((workspace) =>
+                  <option key={workspace.workspaceId} value={workspace.workspaceId}>{workspace.name}</option>)}
+              </select></label>
+              <button ref={starredFilter} className="agent-follow-filter" type="button" aria-pressed={starredOnly}
+                onClick={() => navigate('follow', requestedWorkspaceId, undefined, false, !starredOnly)}>
+                <Star size={16} aria-hidden="true" /> Starred
               </button>
             </div>
-          </div>
-
-          <div className="machine-activity-overview__status">
-            <section className="machine-activity-summary" aria-label="Active agent summary">
-              <span><Bot size={14} /><b>{activeAgentCount}</b><small>{activeAgentCount === 1 ? 'active agent' : 'active agents'}</small></span>
-              <span><Activity size={14} /><b>{activeWorkspaces.length}</b><small>{activeWorkspaces.length === 1 ? 'project' : 'projects'}</small></span>
-              {activeSubagentCount > 0 && <span><Route size={14} /><b>{activeSubagentCount}</b><small>{activeSubagentCount === 1 ? 'subagent' : 'subagents'}</small></span>}
-            </section>
-            <a className="machine-activity-back" href="/activity/light">Agent Flow Light</a>
-          </div>
+          </header>
+          <ChatSearch query={query} onChange={setQuery} />
+          {error && <p className="agent-follow-source" role="alert">CAVE is reconnecting. {error}</p>}
+          <AgentFollowList key={starredOnly ? `starred:${requestedWorkspaceId ?? ''}` : 'follow'} workspaces={workspaces}
+            workspaceId={requestedWorkspaceId} nowMs={nowMs} waiting={isLoading} catalogAvailable={error === null} starredOnly={starredOnly}
+            matchesChat={matchesChat}
+            returnProject={followReturnProject}
+            onOpenProject={(project, destination) => {
+              window.history.replaceState({ ...window.history.state, caveFollowReturnTarget: null, caveFollowReturnProject: project }, '')
+              navigate(destination, project)
+            }}
+            focusStarredFilter={() => starredFilter.current?.focus()}
+            returnTarget={followReturnTarget} onReturnHandled={onFollowReturnHandled}
+            onOpen={(chat) => {
+              // Both Back paths can return to a fresh document after the detail page reloads.
+              window.history.replaceState({ ...window.history.state, caveFollowReturnTarget: chat, caveFollowReturnProject: null }, '')
+              navigate('follow', chat.workspaceId, { kind: 'task', id: chat.taskId })
+            }} />
+        </>}
+      </section>
+    </MachinePageFrame>
+  }
+  const focusedCanvas = view === 'chats' || view === 'wall' || view === 'graph' && displayWorkspaces.length === 1
+  const overview = <div className="machine-activity-overview">
+    <div className="machine-activity-heading">
+      <h1>Agent flow</h1>
+      <div className="machine-activity-heading__actions">
+        <label className="machine-activity-project-select">
+          <select aria-label="Project" value={requestedWorkspaceId ?? ''} onChange={(event) => {
+            navigate(view, event.target.value || null)
+          }}>
+            <option value="">All active projects</option>
+            {workspaces.filter((workspace) => workspace.isAvailable).map((workspace) =>
+              <option key={workspace.workspaceId} value={workspace.workspaceId}>{workspace.name}</option>)}
+          </select>
+        </label>
+        <div className="machine-activity-layout-toggle" role="group" aria-label="Agent flow view">
+          <button type="button" aria-pressed={view === 'graph'} className={view === 'graph' ? 'is-active' : ''} onClick={() => selectView('graph')}><Route size={14} /> Graph</button>
+          <button type="button" aria-pressed={view === 'wall'} className={view === 'wall' ? 'is-active' : ''} onClick={() => selectView('wall')}><LayoutGrid size={14} /> Wall</button>
+          <button type="button" aria-pressed={view === 'chats'} className={view === 'chats' ? 'is-active' : ''} onClick={() => selectView('chats')}><MessageSquare size={14} /> Chats</button>
+          <button type="button" aria-pressed={view === 'timeline'} className={view === 'timeline' ? 'is-active' : ''} onClick={() => selectView('timeline')}><Route size={14} /> Timeline</button>
+          <button type="button" aria-pressed={view === 'compact'} className={view === 'compact' ? 'is-active' : ''} onClick={() => selectView('compact')}><List size={14} /> Compact</button>
         </div>
+        {displayWorkspaces.length > 1 && (view === 'timeline' || view === 'compact') && <div className="machine-activity-layout-toggle" role="group" aria-label="Project layout">
+          <button
+            type="button"
+            className={layout === 'grid' ? 'is-active' : ''}
+            aria-pressed={layout === 'grid'}
+            onClick={() => selectLayout('grid')}
+            title="Show projects side by side"
+          >
+            <LayoutGrid size={14} /> Grid
+          </button>
+          <button
+            type="button"
+            className={layout === 'list' ? 'is-active' : ''}
+            aria-pressed={layout === 'list'}
+            onClick={() => selectLayout('list')}
+            title="Show projects in one column"
+          >
+            <List size={14} /> List
+          </button>
+        </div>}
+        <button type="button" aria-label="Refresh" title="Refresh" onClick={() => void refresh()} disabled={isLoading}>
+          <RefreshCw size={15} className={isLoading ? 'is-spinning' : ''} /> <span>Refresh</span>
+        </button>
+      </div>
+    </div>
+
+    <div className="machine-activity-overview__status">
+      <section className="machine-activity-summary" aria-label="Active agent summary">
+        <span><Bot size={14} /><b>{activeAgentCount}</b><small>{activeAgentCount === 1 ? 'active agent' : 'active agents'}</small></span>
+        <span><Activity size={14} /><b>{countedWorkspaces.length}</b><small>{countedWorkspaces.length === 1 ? 'project' : 'projects'}</small></span>
+        {activeSubagentCount > 0 && <span><Route size={14} /><b>{activeSubagentCount}</b><small>{activeSubagentCount === 1 ? 'subagent' : 'subagents'}</small></span>}
+      </section>
+      <div className="machine-activity-view-links">
+        <a className="machine-activity-back" aria-label="Follow agents" {...otherViewLink}>{view === 'chats' ? 'Follow' : 'Follow agents'}</a>
+        <a className="machine-activity-back" aria-label="Agent Flow Light" href={requestedWorkspaceId
+          ? '/activity/light?' + new URLSearchParams({ workspace: requestedWorkspaceId }) : '/activity/light'}>{view === 'chats' ? 'Light' : 'Agent Flow Light'}</a>
+      </div>
+    </div>
+  </div>
+  const chatNavigation = view === 'chats' && <div className="machine-chats-navigation">
+    {overview}
+    {!requestedTaskId && <div className="machine-chats-navigation__tools" ref={setChatToolsContainer} />}
+  </div>
+  return (
+    <MachinePageFrame className={`machine-activity-page${focusedCanvas ? ' machine-activity-page--focused' : ''}${view === 'chats' ? ' machine-activity-page--chats' : ''}`}
+      navigation={chatNavigation}>
+      <section className="dashboard-content machine-activity-content">
+        {view !== 'chats' && overview}
 
         {error !== null && (
           <div className="dashboard-alert" role="alert">
@@ -292,29 +510,41 @@ export function MachineActivityPage() {
           </div>
         )}
 
-        {view === 'chats' ? (
-          sources.length > 0 || activeAgentCount > 0
-            ? <ActiveChats sources={sources.filter(({ workspace }) => requestedWorkspaceId === null || requestedWorkspaceId === workspace.workspaceId)}
-                nowMs={nowMs} />
-            : isLoading ? <p role="status">Finding active Codex chats…</p> : <ActivityCaptureEmpty canCheck={error === null} />
-        ) : view === 'wall' ? <div className="machine-agent-wall">
+        {view === 'chats' ? <>
+          <ActiveChats sources={scopedSources}
+            nowMs={nowMs} workspaceId={requestedWorkspaceId} projectName={selectedWorkspace?.name} selectedTaskId={requestedTaskId}
+            matchesChat={requestedTaskId ? null : matchesChat} projectEvidence={projectEvidence} pendingWorkspaces={pendingChatWorkspaces}
+            searchControl={!requestedTaskId && <ChatSearch query={query} onChange={setQuery} />}
+            toolsContainer={chatToolsContainer}
+            onSelect={(workspaceId, taskId) => navigate('chats', workspaceId, { kind: 'task', id: taskId })}
+            onClear={clearDetail} onArrivalReady={onArrivalReady}
+            onOpenSubagents={(params) => commitRoute(params, window.location.search)} />
+        </> : view === 'wall' ? <div className="machine-agent-wall">
           {wallChoices.length > 0 && (wallChoices.length > 1 || !selectedWall) && <label className="machine-activity-project-select">
             <span>Task</span>
-            <select value={selectedWall?.key ?? ''} onChange={(event) => {
+            <select value={wallChoiceKey} onChange={(event) => {
               const selected = wallChoices.find((choice) => choice.key === event.target.value)
-              setWallSelection(selected ? { workspaceId: selected.workspaceId, taskId: selected.taskId } : null)
+              if (selected && lightWall) {
+                const next = machineActivityParams('wall', selected.workspaceId, { kind: 'task', id: selected.taskId })
+                next.set(wallLightParam, '1')
+                commitRoute(next, null)
+              } else if (selected) navigate('wall', selected.workspaceId, { kind: 'task', id: selected.taskId })
+              else if (!lightWall) navigate('wall', requestedWorkspaceId, undefined, true)
             }}>
-              <option value="">Choose a task</option>
-              {wallChoices.map(({ key, root, timeline }) => <option key={key} value={key}>
-                {timeline.workspace.name} · {formatClock(root.agent.startedAtUtc)} {root.agent.summary ? '· ' + root.agent.summary.slice(0, 80) : ''}
-              </option>)}
+              <option value="" disabled={lightWall}>Choose a task</option>
+              {requestedTaskId && !selectedWall && <option value={wallChoiceKey} disabled>Selected chat</option>}
+              {wallOptions.map(({ key, label }) => <option key={key} value={key}>{label}</option>)}
             </select>
           </label>}
-          {selectedWall ? <AgentWall key={selectedWall.key} workspaceId={selectedWall.workspaceId}
-            taskId={selectedWall.taskId} lanes={wallLanes} sharingEnabled={selectedWall.timeline.sharingEnabled}
-            onBack={() => selectView('graph')} />
+          {wallRoute ? <AgentWall workspaceId={wallRoute.workspaceId} taskId={wallRoute.taskId}
+            lanes={wallLanes} sharingEnabled={selectedWallTimeline?.sharingEnabled ?? null} preferredSubagentId={wallSubagent}
+            rememberedParticipantId={rememberedWallParticipant} onSelectParticipant={selectWallParticipant}
+            lightAgents={wallLight?.agents} lightUnavailable={Boolean(wallLightRead?.error || wallLightRead?.snapshot?.sourceStatus === 'Degraded')}
+            lightLimited={wallLight?.activeAncestryLimited}
+            onBack={wallFromChats ? clearDetail : () => selectView('graph')} backLabel={wallFromChats ? 'Back to Chats' : undefined}
+            onClear={requestedTaskId ? clearDetail : undefined} />
             : wallChoices.length === 0 && activeAgentCount === 0 && !isLoading && error === null
-              && displayWorkspaces.length === 0 ? <ActivityCaptureEmpty />
+              && displayWorkspaces.length === 0 ? emptyActivity
             : <p role="status">{wallChoices.length === 0
               ? isLoading || displayWorkspaces.length > 0 && timelines.length === 0
                 ? 'Finding recent Codex tasks…' : 'No recent Codex tasks are available.'
@@ -322,7 +552,8 @@ export function MachineActivityPage() {
         </div> : isLoading && workspaces.length === 0 ? (
           <div className="dashboard-empty"><span className="loading-orbit"><Route size={22} /></span>Reading active work…</div>
         ) : displayWorkspaces.length === 0 ? (
-          <ActivityCaptureEmpty canCheck={error === null} />
+          requestedAgentId ? <UnavailableDetail kind="agent" pending={detailPending}
+            onClear={clearDetail} /> : emptyActivity
         ) : (
           <div className={`machine-activity-projects machine-activity-projects--${view === 'graph' ? 'graphs' : layout}`}>
             {displayWorkspaces.map((workspace) => {
@@ -350,7 +581,11 @@ export function MachineActivityPage() {
                   selectedAgentId={requestedAgentId}
                   onDismissAgent={(agentId, updatedAtUtc) => dismissAgent(workspace.workspaceId, agentId, updatedAtUtc)}
                   dismissedAgents={dismissedAgents}
-                  onOpenWall={(taskId) => switchToWall({ workspaceId: workspace.workspaceId, taskId })}
+                  onSelectAgent={(agentId) => {
+                    if (agentId) navigate('graph', workspace.workspaceId, { kind: 'agent', id: agentId })
+                    else clearDetail()
+                  }}
+                  onOpenWall={(taskId) => navigate('wall', workspace.workspaceId, { kind: 'task', id: taskId })}
                   onDismiss={() => dismissCompletedProject(workspace.workspaceId)}
                 />
               )
@@ -360,51 +595,6 @@ export function MachineActivityPage() {
       </section>
     </MachinePageFrame>
   )
-}
-
-const captureMessages = {
-  Checking: ['No live activity yet', 'Checking whether Codex can send activity to CAVE.'],
-  Trusted: ['No live activity yet', 'CAVE hooks are trusted. Start work in an initialized Codex project to see it here.'],
-  ReviewRequired: ['CAVE hooks need your review', 'Open /hooks in the Codex CLI and trust the current CAVE definitions. Then start work in your project.'],
-  Disabled: ['Some CAVE hooks are disabled', 'Open /hooks in the Codex CLI to review and enable the CAVE hooks.'],
-  Missing: ['Codex did not find CAVE hooks', 'Check that the CAVE plugin is enabled in the Codex installation this viewer uses.'],
-  Unavailable: ['Could not verify CAVE hook trust', 'Check /hooks in the Codex CLI for the current trust status.'],
-  Demo: ['No demo activity yet', 'Choose a project to see its demo activity.'],
-} as const
-
-function ActivityCaptureEmpty({ canCheck = true }: { canCheck?: boolean }) {
-  const [status, setStatus] = useState<keyof typeof captureMessages>('Checking')
-  const [attempt, setAttempt] = useState(0)
-  useEffect(() => {
-    if (!canCheck) return
-    const request = new AbortController()
-    void fetch('/api/activity/capture', { signal: request.signal, cache: 'no-store' })
-      .then(async (response) => {
-        if (!response.ok) throw new Error('Hook check failed')
-        const result = await response.json() as { status?: string }
-        if (!Object.hasOwn(captureMessages, result.status ?? '')) throw new Error('Invalid hook status')
-        if (!request.signal.aborted) setStatus(result.status as keyof typeof captureMessages)
-      })
-      .catch(() => {
-        if (!request.signal.aborted) setStatus('Unavailable')
-      })
-    return () => request.abort()
-  }, [attempt, canCheck])
-
-  const [title, detail] = canCheck ? captureMessages[status]
-    : ['Live activity is unavailable', 'Refresh Agent Flow to try again.']
-  const needsAttention = status === 'ReviewRequired' || status === 'Disabled' || status === 'Missing'
-  return <div className="dashboard-empty machine-activity-empty">
-    {needsAttention ? <CircleAlert size={26} aria-hidden="true" /> : <Clock3 size={26} aria-hidden="true" />}
-    <div className="machine-activity-capture-status" role="status"><strong>{title}</strong><span>{detail}</span></div>
-    <div className="machine-activity-capture-actions">
-      {canCheck && status !== 'Demo' && <button type="button" disabled={status === 'Checking'} onClick={() => {
-        setStatus('Checking')
-        setAttempt((previous) => previous + 1)
-      }}>Check hooks</button>}
-      <a href="/">Open project overview</a>
-    </div>
-  </div>
 }
 
 function ActivityProjectLoading({
@@ -440,6 +630,7 @@ function ActivityProjectFlow({
   selectedAgentId,
   dismissedAgents,
   onOpenWall,
+  onSelectAgent,
   onDismissAgent,
   onDismiss,
 }: {
@@ -451,6 +642,7 @@ function ActivityProjectFlow({
   selectedAgentId: string | null
   dismissedAgents: string[]
   onOpenWall: (taskId: string) => void
+  onSelectAgent: (agentId: string | null) => void
   onDismissAgent: (agentId: string, updatedAtUtc: string) => void
   onDismiss: () => void
 }) {
@@ -476,13 +668,15 @@ function ActivityProjectFlow({
             <strong>{timeline.prompt ? 'Shared project prompt' : timeline.instructionId === null ? 'Observed task root' : 'Current prompt root'}</strong>
             {timeline.prompt ? <div className="machine-prompt-root__text">
               <LongText text={timeline.prompt.text} title="project prompt" truncated={timeline.prompt.isTruncated} compact />
-            </div> : <p className="machine-prompt-root__text is-private">Prompt text is not shared. Enable public conversation sharing for this workspace to show it.</p>}
+            </div> : <p className="machine-prompt-root__text is-private">{timeline.sharingEnabled
+              ? 'No shared prompt was captured for this task.' : 'Prompt sharing is off for this project.'}</p>}
           </div>
           <time dateTime={timeline.prompt?.occurredAtUtc ?? timeline.instructionAtUtc}>{formatClock(timeline.prompt?.occurredAtUtc ?? timeline.instructionAtUtc)}</time>
         </div>
       </details>}
       {lanes.length === 0 && <p className="machine-agent-empty">{selectedAgentId === null ? 'No recent agents remain in this flow.' : 'This agent is no longer in the recent flow.'}</p>}
-      {view === 'graph' ? <AgentFlowGraph timeline={timeline} lanes={lanes} focused={focused} onOpenWall={onOpenWall} /> : view === 'compact' ? <AgentFlowCompact lanes={lanes} workspaceId={timeline.workspace.workspaceId} openAgentId={selectedAgentId === null ? null : lanes[0]?.agent.agentId} onDismiss={onDismissAgent} /> : <div className="machine-agent-lanes">
+      {view === 'graph' ? <AgentFlowGraph timeline={timeline} lanes={lanes} focused={focused} onOpenWall={onOpenWall}
+        selectedAgentKey={selectedAgentId} onSelectAgent={onSelectAgent} /> : view === 'compact' ? <AgentFlowCompact lanes={lanes} workspaceId={timeline.workspace.workspaceId} openAgentId={selectedAgentId === null ? null : lanes[0]?.agent.agentId} onDismiss={onDismissAgent} /> : <div className="machine-agent-lanes">
         {lanes.map((lane) => (
           <AgentTimelineLane key={lane.agent.agentId} lane={lane} workspaceId={timeline.workspace.workspaceId} nowMs={nowMs} active={lane.active}
             onDismiss={() => onDismissAgent(lane.agent.agentId, lane.agent.updatedAtUtc)} />
@@ -546,14 +740,15 @@ function AgentTimelineLane({
         <AgentAvatar phase={agent.phase} active={active} isSubagent={agent.isSubagent} configuration={agent.configuration ?? null} size={35} />
         <span>
           <strong>{agent.publicId ? <a href={`/activity?workspace=${encodeURIComponent(workspaceId)}&agent=${encodeURIComponent(agent.publicId)}`}>{agentDisplayName(agent)}</a> : agentDisplayName(agent)}</strong>
-          <small>{active ? phase : 'Done'} · {formatDuration(lane.durationMs)}</small>
+          <small>{active ? phase : agent.state === 'Completed' || lane.completionSummary ? 'Done' : 'Idle'} · {formatDuration(lane.durationMs)}</small>
           <AgentModelLabel configuration={agent.configuration} />
         </span>
       </div>
-      {active ? (
+      {active || agent.state !== 'Completed' && !lane.completionSummary ? (
         <div className="machine-agent-lane__action">
           <small>{focusLabel}</small>
           {focus ? <LongText text={focus} title={focusLabel.toLowerCase()} compact /> : <p>No work detail was observed.</p>}
+          {lane.prompt && <LongText text={lane.prompt.text} title="task prompt" truncated={lane.prompt.isTruncated} compact />}
         </div>
       ) : (
         <section className="machine-agent-lane__action machine-completion-summary" aria-label={`${agentDisplayName(agent)} completion summary`}>
@@ -659,8 +854,7 @@ function formatClock(value: string): string {
     : date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })
 }
 
-function readMachineActivityView(): MachineActivityView {
-  const params = new URLSearchParams(window.location.search)
+function readMachineActivityView(params: URLSearchParams): MachineActivityView {
   const requested = params.get('view')
   if (isMachineActivityView(requested)) return requested
   if (window.location.pathname === '/activity/flow2') return 'graph'
@@ -673,5 +867,5 @@ function readMachineActivityView(): MachineActivityView {
 }
 
 function isMachineActivityView(value: string | null): value is MachineActivityView {
-  return value === 'compact' || value === 'timeline' || value === 'wall' || value === 'graph' || value === 'chats'
+  return value === 'compact' || value === 'timeline' || value === 'wall' || value === 'graph' || value === 'chats' || value === 'follow'
 }

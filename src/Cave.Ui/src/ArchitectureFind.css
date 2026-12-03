@@ -1,0 +1,24 @@
+.architecture-find {
+  width: min(36rem, calc(100vw - 32px));
+  max-height: min(36rem, calc(100dvh - 32px));
+  margin: min(14vh, 100px) auto auto;
+  padding: 16px;
+  color: var(--text);
+  background: var(--surface-raised);
+  border: 1px solid var(--line-strong);
+  border-radius: 12px;
+  box-shadow: 0 16px 40px var(--shadow);
+  overflow: auto;
+}
+.architecture-find::backdrop { background: color-mix(in srgb, var(--bg) 56%, transparent); }
+.architecture-find > header { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 10px; }
+.architecture-find h2 { margin: 0; font-size: 15px; font-weight: 650; }
+.architecture-find__close { display: grid; place-items: center; width: 32px; height: 32px; color: var(--text-muted); background: none; border: 1px solid var(--line); border-radius: 7px; cursor: pointer; }
+.architecture-find input { width: 100%; padding: 9px 10px; color: var(--text); font: inherit; background: var(--surface-subtle); border: 1px solid var(--line-strong); border-radius: 7px; }
+.architecture-find input:focus-visible, .architecture-find__close:focus-visible { outline: 2px solid var(--violet); outline-offset: 2px; }
+.architecture-find ul { max-height: min(24rem, 50dvh); margin: 8px 0 0; padding: 0; list-style: none; overflow: auto; }
+.architecture-find li { display: grid; gap: 3px; padding: 9px 10px; border: 1px solid transparent; border-radius: 7px; cursor: pointer; overflow-wrap: anywhere; }
+.architecture-find li[aria-selected='true'], .architecture-find li:hover { background: var(--violet-soft); border-color: color-mix(in srgb, var(--violet) 32%, var(--line)); }
+.architecture-find li strong { font-size: 13px; }
+.architecture-find li span, .architecture-find li small, .architecture-find p { color: var(--text-muted); font-size: 12px; }
+.architecture-find p { margin: 10px 0 0; }

@@ -20,7 +20,11 @@ afterEach(async () => {
 async function fixture() {
   const root = await mkdtemp(join(tmpdir(), 'cave-single-html-'))
   fixtures.push(root)
-  await writeFile(join(root, 'index.html'), '<!doctype html><html><head></head><body><script type="module" src="./main.js"></script></body></html>')
+  await writeFile(join(root, 'index.html'), `<!doctype html><html><head></head><body>
+    <div id="root"></div><!-- cave-app-entry -->
+    <script type="module" src="./main.js"></script>
+    <script id="optional-data" type="text/plain">late data</script>
+  </body></html>`)
   await writeFile(join(root, 'main.js'), `
     import './style.css'
     import logo from './logo.svg'
@@ -48,8 +52,12 @@ describe('singleHtml build contract', () => {
     expect(html).toContain('<style>')
     expect(html).not.toMatch(/<script\b[^>]*\bsrc=|<link\b[^>]*rel="stylesheet"/i)
     expect(html.match(/<\/style>/gi)).toHaveLength(1)
-    expect(html.match(/<\/script>/gi)).toHaveLength(1)
-    const script = html.match(/<script\b[^>]*>([\s\S]*?)<\/script\b[^>]*>/i)?.[1]
+    expect(html.match(/<\/script>/gi)).toHaveLength(3)
+    const entry = html.match(/<script type="text\/plain">([\s\S]*?)<\/script>\s*<script>([\s\S]*?)<\/script>/i)
+    expect(entry?.[2]).toContain("entry.type = 'module'")
+    expect(entry?.index).toBeGreaterThan(html.indexOf('<div id="root">'))
+    expect(entry?.index).toBeLessThan(html.indexOf('id="optional-data"'))
+    const script = entry?.[1]
     expect(script).toBeDefined()
     const modulePath = join(root, 'embedded.mjs')
     await writeFile(modulePath, script!)

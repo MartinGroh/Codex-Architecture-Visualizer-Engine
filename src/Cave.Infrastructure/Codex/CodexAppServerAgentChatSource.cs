@@ -9,11 +9,110 @@ using Cave.Domain;
 namespace Cave.Infrastructure.Codex;
 
 /// <summary>Reads published task history through the existing read-only local Codex App Server.</summary>
-public sealed class CodexAppServerAgentChatSource(string? codexCommand = null) : ICodexAgentChatSource
+public sealed class CodexAppServerAgentChatSource(string? codexCommand = null) : ICodexAgentChatSource, IDisposable
 {
     private const int MaxThreads = 32;
     private const int MaxLineCharacters = 8 * 1024 * 1024;
     private static readonly TimeSpan ReadTimeout = TimeSpan.FromSeconds(12);
+    private static readonly StringComparer PathComparer = OperatingSystem.IsWindows()
+        ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
+    private readonly SemaphoreSlim _listGate = new(1);
+    private (string[] Directories, DateTimeOffset ReadAt, IReadOnlyList<CodexChatIdentity>? Chats)? _listing;
+
+    /// <inheritdoc />
+    public async Task<IReadOnlyList<CodexChatIdentity>?> ListAsync(IReadOnlyList<string> directories, CancellationToken cancellationToken)
+    {
+        if (directories.Count == 0) return [];
+        var requested = directories.Order(PathComparer).ToArray();
+        await _listGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            if (_listing is { } cached
+                && DateTimeOffset.UtcNow - cached.ReadAt < TimeSpan.FromSeconds(12)
+                && requested.SequenceEqual(cached.Directories, PathComparer))
+                return cached.Chats;
+
+            var chats = await ReadDirectoryAsync(requested, cancellationToken).ConfigureAwait(false);
+            _listing = (requested, DateTimeOffset.UtcNow, chats);
+            return chats;
+        }
+        finally
+        {
+            _listGate.Release();
+        }
+    }
+
+    /// <inheritdoc />
+    public void Dispose() => _listGate.Dispose();
+
+    private async Task<IReadOnlyList<CodexChatIdentity>?> ReadDirectoryAsync(
+        string[] directories, CancellationToken cancellationToken)
+    {
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeout.CancelAfter(TimeSpan.FromSeconds(10));
+        var token = timeout.Token;
+        try
+        {
+            using var process = new Process { StartInfo = CodexAppServerProcess.CreateStartInfo(codexCommand) };
+            if (!process.Start()) return null;
+            var stderr = DrainAsync(process.StandardError, token);
+            try
+            {
+                var reader = new CodexAppServerJsonReader(process.StandardOutput, 1_048_576);
+                await CodexAppServerProcess.WriteAsync(process, new
+                {
+                    id = 1, method = "initialize",
+                    @params = new { clientInfo = new { name = "cave", version = "0.3.0" }, capabilities = new { experimentalApi = true } },
+                }, token).ConfigureAwait(false);
+                using var ready = await reader.ReadResponseAsync(1, token).ConfigureAwait(false);
+                if (ready.RootElement.TryGetProperty("error", out _)) return null;
+
+                await CodexAppServerProcess.WriteAsync(process, new { method = "initialized", @params = new { } }, token)
+                    .ConfigureAwait(false);
+                const int limit = 64;
+                await CodexAppServerProcess.WriteAsync(process, new
+                {
+                    id = 2, method = "thread/list",
+                    // Polling a metadata-only directory must not ask Codex to scan or repair chat rollouts.
+                    @params = new { limit, sortKey = "updated_at", archived = false, cwd = directories, useStateDbOnly = true },
+                }, token).ConfigureAwait(false);
+                using var response = await reader.ReadResponseAsync(2, token).ConfigureAwait(false);
+                if (!Page(ResultOf(response), out var data, limit)) return null;
+
+                var allowed = directories.ToHashSet(PathComparer);
+                var chats = new List<CodexChatIdentity>();
+                foreach (var entry in data.EnumerateArray())
+                {
+                    var path = Text(entry, "cwd");
+                    var id = Text(entry, "id");
+                    if (path is null || !allowed.Contains(path) || !Guid.TryParseExact(id, "D", out var threadId)
+                        || Property(entry, "parentThreadId").ValueKind is not (JsonValueKind.Null or JsonValueKind.Undefined)
+                        || Text(entry, "source") is null
+                        || Integer(entry, "updatedAt") is not (> 0 and <= 253402300799L and var updated))
+                        continue;
+                    // Titles and previews may contain unshared prompt text. Never project them here.
+                    if (Property(entry, "ephemeral").ValueKind == JsonValueKind.True) continue;
+                    var canReceiveInput = Property(entry, "canAcceptDirectInput").ValueKind != JsonValueKind.False;
+                    chats.Add(new(threadId.ToString("D"), path, DateTimeOffset.FromUnixTimeSeconds(updated), canReceiveInput));
+                }
+                return chats;
+            }
+            finally
+            {
+                await CodexAppServerProcess.StopAsync(process).ConfigureAwait(false);
+                await stderr.ConfigureAwait(false);
+            }
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+            return null;
+        }
+        catch (Exception exception) when (exception is Win32Exception or IOException or InvalidOperationException
+            or TimeoutException or JsonException)
+        {
+            return null;
+        }
+    }
 
     /// <inheritdoc />
     public async Task<CodexAgentChatBatch> ReadAsync(string rootThreadId, IReadOnlyCollection<string> candidateThreadIds,
@@ -94,9 +193,10 @@ public sealed class CodexAppServerAgentChatSource(string? codexCommand = null) :
         private readonly Dictionary<string, Metadata?> _metadata = new(StringComparer.Ordinal);
         private readonly Dictionary<string, Thread> _verified = new(StringComparer.Ordinal);
         private readonly List<Thread> _order = [];
-        private readonly PriorityQueue<Published, DateTimeOffset> _published = new();
+        private readonly PriorityQueue<Published, (DateTimeOffset At, long Order)> _published = new();
         private int _requestId;
         private int _imageBytes;
+        private bool _pagedHistoryUnavailable;
 
         internal bool Incomplete { get; set; }
 
@@ -183,6 +283,11 @@ public sealed class CodexAppServerAgentChatSource(string? codexCommand = null) :
 
             async Task ReadThreadAsync(Thread thread)
             {
+                if (_pagedHistoryUnavailable)
+                {
+                    thread.MarkIncomplete();
+                    return;
+                }
                 var discoveries = new List<(string Id, DateTimeOffset At)>();
                 string? cursor = null;
                 var itemPages = 0;
@@ -195,7 +300,12 @@ public sealed class CodexAppServerAgentChatSource(string? codexCommand = null) :
                         limit = TurnPageSize,
                         itemsView = "notLoaded",
                         sortDirection = "desc",
-                    }).ConfigureAwait(false);
+                    }, reportUnsupported: true).ConfigureAwait(false);
+                    if (IsMethodUnavailable(response, "thread/turns/list"))
+                    {
+                        await ReadLegacyRootAsync(thread).ConfigureAwait(false);
+                        return;
+                    }
                     var result = ResultOf(response);
                     if (!Page(result, out var turns, TurnPageSize))
                     {
@@ -239,7 +349,7 @@ public sealed class CodexAppServerAgentChatSource(string? codexCommand = null) :
                                     limit = itemPageSize,
                                     sortDirection = "desc",
                                     deferOutput = new { commandExecution = true, mcpToolCall = true },
-                                }).ConfigureAwait(false);
+                                }, reportUnsupported: true).ConfigureAwait(false);
                             }
                             catch (InvalidDataException) when (itemPageSize > 1)
                             {
@@ -255,6 +365,11 @@ public sealed class CodexAppServerAgentChatSource(string? codexCommand = null) :
 
                             using (document)
                             {
+                                if (IsMethodUnavailable(document, "thread/items/list"))
+                                {
+                                    await ReadLegacyRootAsync(thread).ConfigureAwait(false);
+                                    return;
+                                }
                                 var itemsResult = ResultOf(document);
                                 if (!Page(itemsResult, out var items, itemPageSize))
                                 {
@@ -302,7 +417,69 @@ public sealed class CodexAppServerAgentChatSource(string? codexCommand = null) :
                     await VerifyLineageAsync(id, thread.Metadata.Id).ConfigureAwait(false);
             }
 
-            async Task<JsonDocument?> RequestAsync(string method, object parameters)
+            async Task ReadLegacyRootAsync(Thread thread)
+            {
+                _pagedHistoryUnavailable = true;
+                if (thread.Metadata.Id != rootThreadId)
+                {
+                    thread.MarkIncomplete();
+                    return;
+                }
+
+                // Older Desktop versions expose only the exact full-thread read. The same bounded
+                // reader caps its response, and only this authorized root may use this call.
+                using var response = await RequestAsync("thread/read", new { threadId = rootThreadId, includeTurns = true })
+                    .ConfigureAwait(false);
+                var nativeThread = Property(ResultOf(response), "thread");
+                var turns = Property(nativeThread, "turns");
+                if (NativeId(nativeThread, "id") != rootThreadId || turns.ValueKind != JsonValueKind.Array)
+                {
+                    thread.MarkIncomplete();
+                    return;
+                }
+
+                thread.ReadSucceeded = true;
+                var remaining = MaxItemPages * ItemPageSize;
+                if (turns.GetArrayLength() > MaxTurnPages * TurnPageSize) thread.MarkIncomplete();
+                foreach (var (turn, turnIndex) in turns.EnumerateArray().Select((turn, index) => (turn, index))
+                    .TakeLast(MaxTurnPages * TurnPageSize).Reverse())
+                {
+                    var turnId = NativeId(turn, "id");
+                    var turnStart = SecondsTimestamp(turn, "startedAt");
+                    var items = Property(turn, "items");
+                    if (turnId is null || items.ValueKind != JsonValueKind.Array) continue;
+                    thread.Turns.Add(turnId);
+
+                    var take = Math.Min(remaining, items.GetArrayLength());
+                    if (take < items.GetArrayLength()) thread.MarkIncomplete();
+                    var turnCompleted = Text(turn, "status") == "completed" || SecondsTimestamp(turn, "completedAt") is not null;
+                    foreach (var (entry, itemIndex) in items.EnumerateArray().Select((item, index) => (item, index)).TakeLast(take).Reverse())
+                    {
+                        var item = Property(entry, "item");
+                        if (item.ValueKind == JsonValueKind.Undefined) item = entry;
+                        if (Property(entry, "turnId").ValueKind != JsonValueKind.Undefined && NativeId(entry, "turnId") != turnId
+                            || NativeId(item, "id") is not { } itemId || thread.Items.Contains((turnId, itemId)))
+                            continue;
+
+                        var exactAt = Timestamp(entry, "completedAtMs");
+                        // With no item clock, a turn that began in the current sharing period proves
+                        // its public prompt and saved commentary belong to that period. Wait for a
+                        // native completion signal before accepting an untimed final or other output.
+                        if ((exactAt ?? turnStart) is not { } at || at < sharedSinceUtc
+                            || ReadPublishedItem(Text(item, "type"), item) is not { } content
+                            || exactAt is null && !turnCompleted && content.Kind == ConversationMessageKind.Final)
+                            continue;
+                        var nativeOrder = exactAt is null ? (long)turnIndex * MaxLineCharacters + itemIndex : (long?)null;
+                        thread.Items.Add((turnId, itemId));
+                        Publish(thread.Metadata.Id, new(itemId, turnId, NativeId(turn, "rootTurnId"),
+                            content.Role, content.Kind, at, content.Text, content.IsTruncated, content.Images, NativeOrder: nativeOrder));
+                    }
+                    remaining -= take;
+                    if (remaining == 0) break;
+                }
+            }
+
+            async Task<JsonDocument?> RequestAsync(string method, object parameters, bool reportUnsupported = false)
             {
                 var id = ++_requestId;
                 if (id > MaxRequests)
@@ -310,7 +487,7 @@ public sealed class CodexAppServerAgentChatSource(string? codexCommand = null) :
                 await CodexAppServerProcess.WriteAsync(process, new { method, id, @params = parameters }, token)
                     .ConfigureAwait(false);
                 var response = await reader.ReadResponseAsync(id, token).ConfigureAwait(false);
-                if (response.RootElement.TryGetProperty("result", out _))
+                if (response.RootElement.TryGetProperty("result", out _) || reportUnsupported && IsMethodUnavailable(response, method))
                     return response;
                 response.Dispose();
                 return null;
@@ -373,7 +550,12 @@ public sealed class CodexAppServerAgentChatSource(string? codexCommand = null) :
                 return;
             var projected = new CodexAgentChatEntry(itemId, turnId, rootTurnId, content.Role, content.Kind,
                 publishedAt, content.Text, content.IsTruncated, content.Images);
-            _published.Enqueue(new Published(thread.Metadata.Id, projected), publishedAt);
+            Publish(thread.Metadata.Id, projected);
+        }
+
+        private void Publish(string threadId, CodexAgentChatEntry entry)
+        {
+            _published.Enqueue(new Published(threadId, entry), (entry.PublishedAtUtc, entry.NativeOrder ?? 0));
             if (_published.Count > MaxMessages)
             {
                 _published.Dequeue();
@@ -504,14 +686,70 @@ public sealed class CodexAppServerAgentChatSource(string? codexCommand = null) :
                 thread.ReadSucceeded
                     ? thread.Incomplete ? CodexAgentChatStatus.Partial : CodexAgentChatStatus.Available
                     : CodexAgentChatStatus.Unavailable,
-                entries[thread.Metadata.Id].OrderBy(entry => entry.PublishedAtUtc)
-                    .ThenBy(entry => entry.ItemId, StringComparer.Ordinal).ToArray())).ToArray();
+                LabelAnsweredQuestions(entries[thread.Metadata.Id]))).ToArray();
             var status = threads.All(thread => thread.Status == CodexAgentChatStatus.Unavailable)
                 ? CodexAgentChatStatus.Unavailable
                 : Incomplete || threads.Any(thread => thread.Status != CodexAgentChatStatus.Available)
                     ? CodexAgentChatStatus.Partial
                     : CodexAgentChatStatus.Available;
             return new CodexAgentChatBatch(rootThreadId, status, threads);
+        }
+
+        private static CodexAgentChatEntry[] LabelAnsweredQuestions(IEnumerable<CodexAgentChatEntry> entries)
+        {
+            var ordered = entries.OrderBy(entry => entry.PublishedAtUtc)
+                .ThenBy(entry => entry.NativeOrder)
+                .ThenBy(entry => entry.ItemId, StringComparer.Ordinal).ToArray();
+            var prompts = ordered.Where(entry => entry.Role == ConversationRole.Assistant
+                    && entry.Kind == ConversationMessageKind.Final && entry.ItemId.StartsWith("call_", StringComparison.Ordinal))
+                .ToLookup(entry => entry.ItemId, StringComparer.Ordinal);
+            if (prompts.Count == 0) return ordered;
+
+            var answered = new HashSet<CodexAgentChatEntry>();
+            foreach (var entry in ordered.Where(entry => entry.Role == ConversationRole.User && !entry.IsTruncated))
+            {
+                ReadQuestionReply(entry.Text, (id, question) =>
+                {
+                    foreach (var prompt in prompts[id])
+                        if (prompt.PublishedAtUtc <= entry.PublishedAtUtc && prompt.Text.Contains(question, StringComparison.Ordinal))
+                            answered.Add(prompt);
+                });
+            }
+            return ordered.Select(entry => answered.Contains(entry) ? entry with { IsQuestion = true } : entry).ToArray();
+        }
+
+        private static void ReadQuestionReply(string text, Action<string, string> onAnswer)
+        {
+            const string start = "<send_user_message_question_reply>";
+            const string end = "</send_user_message_question_reply>";
+            var source = text.AsMemory().Trim();
+            if (!source.Span.StartsWith(start, StringComparison.Ordinal) || !source.Span.EndsWith(end, StringComparison.Ordinal))
+                return;
+
+            try
+            {
+                using var replies = JsonDocument.Parse(source[start.Length..^end.Length]);
+                if (replies.RootElement.ValueKind != JsonValueKind.Array) return;
+                foreach (var reply in replies.RootElement.EnumerateArray())
+                {
+                    if (Text(reply, "questionItemId") is not { } identifier || Text(reply, "answer") is null
+                        || Text(reply, "question") is not { Length: > 0 } question) continue;
+                    // The native question key is a JSON tuple, not a user-visible item identifier.
+                    using var key = JsonDocument.Parse(identifier);
+                    var parts = key.RootElement;
+                    if (parts.ValueKind == JsonValueKind.Array && parts.GetArrayLength() == 3
+                        && parts[0].ValueKind == JsonValueKind.String
+                        && parts[0].GetString() is "request_user_input" or "request_user_input_async"
+                        && parts[1].ValueKind == JsonValueKind.String
+                        && parts[1].GetString() is { } callId && AgentTelemetryIdentity.IsNative(callId)
+                        && parts[2].ValueKind == JsonValueKind.Number && parts[2].TryGetInt32(out var index) && index >= 0)
+                        onAnswer(callId, question);
+                }
+            }
+            catch (JsonException)
+            {
+                // Opaque or malformed prompt text remains a normal message.
+            }
         }
 
         private static string Bound(string value, int maximum = MaxMessageCharacters)
@@ -602,6 +840,16 @@ public sealed class CodexAppServerAgentChatSource(string? codexCommand = null) :
 
     private static JsonElement ResultOf(JsonDocument? document) =>
         document is null ? default : Property(document.RootElement, "result");
+    private static bool IsMethodUnavailable(JsonDocument? document, string method)
+    {
+        if (document is null) return false;
+        var error = Property(document.RootElement, "error");
+        var code = Integer(error, "code");
+        // Some native versions reject unknown method variants during request deserialization.
+        // A generic invalid request or a rejected parameter is not evidence of a missing method.
+        return code == -32601 || code == -32600 && Text(error, "message") is { } message
+            && message.StartsWith($"Invalid request: unknown variant `{method}`,", StringComparison.Ordinal);
+    }
     private static bool Page(JsonElement result, out JsonElement entries, int limit)
     {
         entries = Property(result, "data");
@@ -621,4 +869,7 @@ public sealed class CodexAppServerAgentChatSource(string? codexCommand = null) :
     private static DateTimeOffset? Timestamp(JsonElement value, string name) =>
         Integer(value, name) is > 0 and <= 253402300799999L and var milliseconds
             ? DateTimeOffset.FromUnixTimeMilliseconds(milliseconds) : null;
+    private static DateTimeOffset? SecondsTimestamp(JsonElement value, string name) =>
+        Integer(value, name) is > 0 and <= 253402300799L and var seconds
+            ? DateTimeOffset.FromUnixTimeSeconds(seconds) : null;
 }

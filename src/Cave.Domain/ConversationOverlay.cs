@@ -120,6 +120,9 @@ public enum ConversationDeliveryState
 /// <param name="QueuedAtUtc">When the browser message became durable.</param>
 /// <param name="UpdatedAtUtc">When the delivery state last changed.</param>
 /// <param name="Error">A delivery diagnostic, or <see langword="null"/>.</param>
+/// <param name="OutcomeUnconfirmed">Whether the original reply might have reached the exact Codex chat.</param>
+/// <param name="ActivePickup">Whether the native owner claimed this reply through the active MCP inbox.</param>
+/// <param name="ActivePickupRequested">Whether the sender offered the still-queued reply to the current owner.</param>
 public sealed record ConversationDelivery(
     string MessageId,
     string SessionId,
@@ -127,7 +130,13 @@ public sealed record ConversationDelivery(
     ConversationDeliveryState State,
     DateTimeOffset QueuedAtUtc,
     DateTimeOffset UpdatedAtUtc,
-    string? Error);
+    string? Error,
+    [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
+    bool OutcomeUnconfirmed = false,
+    [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
+    bool ActivePickup = false,
+    [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
+    bool ActivePickupRequested = false);
 
 /// <summary>
 /// Carries the exact-task binding and durable browser-control status independently from chat content.

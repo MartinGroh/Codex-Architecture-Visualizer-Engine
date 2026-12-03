@@ -1,5 +1,7 @@
 using System.Xml.Linq;
+using Cave.Domain;
 using Cave.Infrastructure.CodeGraph;
+using Cave.Infrastructure.Git;
 
 namespace Cave.Tests;
 
@@ -84,6 +86,70 @@ public sealed class CodeGraphPackageDiscoveryTests
         }
     }
 
+    /// <summary>Real Git ignore rules exclude build copies without collapsing duplicate names or tracked source.</summary>
+    [Fact]
+    public async Task GitIgnoredCopiesAreExcludedFromProjectsSymbolsAndRelations()
+    {
+        var root = Path.Combine(Path.GetTempPath(), $"cave-ignore-projects-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(root);
+        try
+        {
+            await NativeGitCommand.RunAsync(root, ["init", "--quiet"], CancellationToken.None);
+            File.WriteAllText(Path.Combine(root, ".gitignore"), "output/\nforced/\nLibrary/\n");
+            var directories = new[] { "src/left", "src/right", "output/archive", "forced/source" };
+            foreach (var directory in directories)
+            {
+                var projectRoot = Path.Join(root, directory);
+                Directory.CreateDirectory(projectRoot);
+                var kept = directory == "src/left" ? """
+                    <ItemGroup>
+                      <ProjectReference Include="../right/Shared.csproj" />
+                      <ProjectReference Include="../../output/archive/Shared.csproj" />
+                    </ItemGroup>
+                    """ : "";
+                File.WriteAllText(Path.Join(projectRoot, "Shared.csproj"),
+                    $"""<Project Sdk="Microsoft.NET.Sdk">{kept}</Project>""");
+                File.WriteAllText(Path.Join(projectRoot, "Node.cs"), "namespace Shared; public class Node;");
+            }
+            await NativeGitCommand.RunAsync(root, ["add", "-f", "--", "forced/source"], CancellationToken.None);
+
+            var cache = Path.Join(root, "Library", "PackageCache", "com.example.readonly@abc");
+            Directory.CreateDirectory(cache);
+            File.WriteAllText(Path.Join(cache, "package.json"), """{ "name": "com.example.readonly" }""");
+
+            var graph = await CodeGraphSemanticIndex.MapGraphAsync(root, new()
+            {
+                Nodes = directories.Select(directory => new CodeGraphSemanticIndex.CodeGraphNode
+                {
+                    Id = directory, Name = "Node", QualifiedName = "Shared.Node", Kind = "class",
+                    FilePath = $"{directory}/Node.cs", Language = "csharp", StartLine = 1, EndLine = 1,
+                }).ToArray(),
+                Edges =
+                [
+                    new() { Source = "src/left", Target = "output/archive", Kind = "references" },
+                    new() { Source = "src/left", Target = "src/right", Kind = "references" },
+                ],
+            }, CancellationToken.None);
+
+            Assert.Equal(3, graph.Nodes.Count(node => node.Kind == ArchitectureNodeKind.Project && node.Name == "Shared"));
+            Assert.Contains(graph.Nodes, node => node.Id == "project:forced/source:Shared");
+            Assert.Contains(graph.Nodes, node => node.Name == "com.example.readonly" && node.CategoryId == "external-package");
+            Assert.DoesNotContain(graph.Nodes, node => node.Id.Contains("output/archive", StringComparison.Ordinal));
+            Assert.Contains(graph.Relations, relation => relation.SourceId == "symbol:src/left" && relation.TargetId == "symbol:src/right");
+            Assert.DoesNotContain(graph.Relations, relation => relation.Id.Contains("output/archive", StringComparison.Ordinal));
+            var reference = Assert.Single(graph.Relations, relation => relation.Kind == ArchitectureRelationKind.ProjectReference);
+            Assert.Equal("project:src/right:Shared", reference.TargetId);
+        }
+        finally
+        {
+            foreach (var path in Directory.EnumerateFiles(root, "*", SearchOption.AllDirectories))
+            {
+                File.SetAttributes(path, FileAttributes.Normal);
+            }
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
     /// <summary>Direct package versions can use either supported MSBuild form.</summary>
     [Fact]
     public void NuGetPackageReaderSupportsAttributeAndChildVersions()
@@ -111,7 +177,7 @@ public sealed class CodeGraphPackageDiscoveryTests
 
     /// <summary>Unity's generated package cache is external while embedded packages remain editable.</summary>
     [Fact]
-    public void UnityPackageCacheManifestsAreClassifiedAsExternalPackages()
+    public async Task UnityPackageCacheManifestsAreClassifiedAsExternalPackages()
     {
         var root = Path.Combine(Path.GetTempPath(), $"cave-unity-package-discovery-{Guid.NewGuid():N}");
         var cachedPackage = Path.Combine(
@@ -129,7 +195,7 @@ public sealed class CodeGraphPackageDiscoveryTests
             File.WriteAllText(cachedPackage, """{ "name": "com.unity.inputsystem" }""");
             File.WriteAllText(embeddedPackage, """{ "name": "com.example.editable" }""");
 
-            var graph = CodeGraphSemanticIndex.MapGraph(root, new CodeGraphSemanticIndex.CodeGraphPayload());
+            var graph = await CodeGraphSemanticIndex.MapGraphAsync(root, new CodeGraphSemanticIndex.CodeGraphPayload(), CancellationToken.None);
             var cachedNode = Assert.Single(graph.Nodes, node => node.Name == "com.unity.inputsystem");
             var embeddedNode = Assert.Single(graph.Nodes, node => node.Name == "com.example.editable");
 

@@ -11,6 +11,31 @@ namespace Cave.Tests;
 /// </summary>
 public sealed class CodexAppServerTurnRunnerTests
 {
+    /// <summary>Once native submission starts, a missing or unusable reply cannot be interpreted as rejection.</summary>
+    [Theory]
+    [InlineData("missingTurn")]
+    [InlineData("lostResponse")]
+    public async Task RunAsyncDistinguishesUncertainSubmissionFromRejection(string mode)
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        var root = CreateRoot();
+        try
+        {
+            var command = await CreateFakeAppServerAsync(root, "session-exact", startResponse: mode);
+            var runner = new CodexAppServerTurnRunner(new RecordingConversationStore(), TimeProvider.System, command);
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            var error = await Assert.ThrowsAsync<CodexTurnOutcomeUncertainException>(() =>
+                runner.RunAsync(root, "session-exact", "message", "A disposable mock prompt", (_, _) => Task.CompletedTask, timeout.Token));
+            Assert.Null(error.TurnId);
+            Assert.Contains("check before sending it again", error.Message);
+            Assert.Equal("session-exact", Assert.Single(await File.ReadAllLinesAsync(Path.Combine(root, "submitted.txt"), timeout.Token)));
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
     /// <summary>Steering uses the same native connection and keeps the original active turn.</summary>
     [Fact]
     public async Task SteerUsesTheOwningConnectionAndExpectedTurn()
@@ -82,8 +107,11 @@ public sealed class CodexAppServerTurnRunnerTests
     /// <summary>
     /// Verifies the complete handshake, exact task validation, turn start, and public-message streaming flow.
     /// </summary>
-    [Fact]
-    public async Task RunAsyncStreamsPublicMessagesFromExactTask()
+    [Theory]
+    [InlineData("session-exact")]
+    [InlineData("another-session-tree")]
+    [InlineData(null)]
+    public async Task RunAsyncStreamsPublicMessagesFromExactTask(string? metadataSessionId)
     {
         if (!OperatingSystem.IsWindows())
         {
@@ -93,7 +121,7 @@ public sealed class CodexAppServerTurnRunnerTests
         var root = CreateRoot();
         try
         {
-            var command = await CreateFakeAppServerAsync(root, "session-exact");
+            var command = await CreateFakeAppServerAsync(root, "session-exact", metadataSessionId: metadataSessionId);
             var store = new RecordingConversationStore();
             var runner = new CodexAppServerTurnRunner(store, TimeProvider.System, command);
             string? startedTurnId = null;
@@ -258,18 +286,23 @@ public sealed class CodexAppServerTurnRunnerTests
         string resolvedSessionId,
         bool activeWriterOnResume = false,
         bool serverRequests = false,
-        bool waitForSteer = false)
+        bool waitForSteer = false,
+        string startResponse = "normal",
+        string? metadataSessionId = "session-exact")
     {
         var pythonPath = Path.Combine(root, "fake_app_server.py");
         var commandPath = Path.Combine(root, "fake_codex.cmd");
         var python = """
             import json
+            import os
             import sys
 
             resolved_session_id = __RESOLVED_SESSION_ID__
+            metadata_session_id = __METADATA_SESSION_ID__
             active_writer_on_resume = __ACTIVE_WRITER_ON_RESUME__
             server_requests = __SERVER_REQUESTS__
             wait_for_steer = __WAIT_FOR_STEER__
+            start_response = __START_RESPONSE__
             experimental_api = False
 
             def send(value):
@@ -291,11 +324,13 @@ public sealed class CodexAppServerTurnRunnerTests
                 elif method in ("thread/read", "thread/resume"):
                     if method == "thread/resume":
                         assert experimental_api and request["params"].get("excludeTurns") is True, "Metadata-only resume requires experimental capability"
-                    send({"id": request_id, "result": {"thread": {
+                    thread = {
                         "id": resolved_session_id,
-                        "sessionId": resolved_session_id,
                         "status": "notLoaded"
-                    }}})
+                    }
+                    if metadata_session_id is not None:
+                        thread["sessionId"] = metadata_session_id
+                    send({"id": request_id, "result": {"thread": thread}})
                 elif method == "thread/fork":
                     assert experimental_api and request["params"].get("excludeTurns") is True, "Paginated ephemeral forks require excludeTurns and experimental capability"
                     assert request["params"].get("deferGoalContinuation") is True, "A memo must defer the inherited goal's automatic continuation"
@@ -308,6 +343,13 @@ public sealed class CodexAppServerTurnRunnerTests
                     }}})
                 elif method == "turn/start":
                     session_id = request["params"]["threadId"]
+                    if start_response != "normal":
+                        with open(os.path.join(os.path.dirname(__file__), "submitted.txt"), "a") as submitted:
+                            submitted.write(session_id + "\n")
+                        if start_response == "lostResponse":
+                            sys.exit(0)
+                        send({"id": request_id, "result": {"turn": {"status": "inProgress"}}})
+                        continue
                     turn_id = "turn-browser"
                     item_id = "assistant-browser"
                     if server_requests:
@@ -378,6 +420,9 @@ public sealed class CodexAppServerTurnRunnerTests
                 "__RESOLVED_SESSION_ID__",
                 System.Text.Json.JsonSerializer.Serialize(resolvedSessionId),
                 StringComparison.Ordinal).Replace(
+                "__METADATA_SESSION_ID__",
+                metadataSessionId is null ? "None" : System.Text.Json.JsonSerializer.Serialize(metadataSessionId),
+                StringComparison.Ordinal).Replace(
                     "__ACTIVE_WRITER_ON_RESUME__",
                     activeWriterOnResume ? "True" : "False",
                     StringComparison.Ordinal).Replace(
@@ -386,7 +431,10 @@ public sealed class CodexAppServerTurnRunnerTests
                         StringComparison.Ordinal).Replace(
                         "__WAIT_FOR_STEER__",
                         waitForSteer ? "True" : "False",
-                        StringComparison.Ordinal);
+                        StringComparison.Ordinal).Replace(
+                            "__START_RESPONSE__",
+                            System.Text.Json.JsonSerializer.Serialize(startResponse),
+                            StringComparison.Ordinal);
         await File.WriteAllTextAsync(pythonPath, python);
         await File.WriteAllTextAsync(
             commandPath,

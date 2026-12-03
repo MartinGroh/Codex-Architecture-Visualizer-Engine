@@ -4,10 +4,10 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   Background,
   BackgroundVariant,
+  ControlButton,
   Controls,
   MiniMap,
   ReactFlow,
-  getViewportForBounds,
   type ReactFlowInstance,
 } from '@xyflow/react'
 import {
@@ -23,6 +23,7 @@ import {
   GitCompareArrows,
   Info as InfoIcon,
   Layers3,
+  Maximize,
   Moon,
   MessageCircle,
   PanelLeftClose,
@@ -43,6 +44,8 @@ import {
   AgentActivityPlacement,
   type AgentActivityPlacementMode,
 } from './AgentActivityPlacement'
+import { architectureViewportForNodes } from './architectureFit'
+import { ArchitectureFind } from './ArchitectureFind'
 import { ArchitectureNodeCard } from './ArchitectureNodeCard'
 import { ArchitectureRouteEdge } from './ArchitectureRouteEdge'
 import {
@@ -54,6 +57,7 @@ import {
 import { ConversationPanel } from './ConversationPanel'
 import { EngineeringWorkspace } from './EngineeringWorkspace'
 import { InfoPanel } from './InfoPanel'
+import { useCaveInfo } from './useCaveInfo'
 import {
   AskNodeDialog,
   NodeContextMenu,
@@ -70,12 +74,13 @@ import {
   type ArchitectureNodeData,
 } from './graphPresentation'
 import { ElkLayoutEngine, type LayoutDensity } from './layout'
+import { NodeDeclarationDetails } from './NodeDeclarationDetails'
 import { architectureNodeVisual } from './nodeVisual'
 import {
   nodeReadabilityCssVariables,
   nodeReadabilityForViewport,
 } from './nodeReadability'
-import { nodeDocumentationSummary } from './nodeDocumentation'
+import { nodeDocumentationPreview } from './nodeDocumentation'
 import { focusActivitySnapshot } from './activityFocus'
 import {
   MobileGraphScopeToggle,
@@ -119,7 +124,6 @@ import {
 import type {
   ArchitectureNode,
   ArchitectureSnapshot,
-  CaveInfoSnapshot,
   GitNodeDelta,
   LiveArchitectureSnapshot,
 } from './types'
@@ -142,7 +146,6 @@ import './App.css'
 const layoutEngine = new ElkLayoutEngine()
 const nodeTypes = { architecture: ArchitectureNodeCard }
 const edgeTypes = { architectureRoute: ArchitectureRouteEdge }
-const graphFitOptions = { padding: '5.36%', maxZoom: 0.78, duration: 240 } as const
 const externalPackageFilterPreferenceKey = 'cave.hide-external-packages'
 const legacyNuGetFilterPreferenceKey = 'cave.hide-nuget-packages'
 const agentActivityPlacementPreferenceKey = 'cave.agent-activity-placement'
@@ -162,13 +165,15 @@ function ArchitectureApp({
   const [nodes, setNodes] = useState<ArchitectureFlowNode[]>([])
   const [edges, setEdges] = useState<ArchitectureFlowEdge[]>([])
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null)
+  const [searchReveal, setSearchReveal] = useState<ReadonlySet<string> | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [interactionError, setInteractionError] = useState<string | null>(null)
   const [hostBridge, setHostBridge] = useState<CodexHostBridge | null>(null)
+  const embeddedBridge = isEmbedded ? hostBridge : null
+  const readInfo = useCallback((signal?: AbortSignal) => embeddedBridge?.readInfo(signal) ?? readCaveInfo(signal), [embeddedBridge])
+  const { info, infoError } = useCaveInfo(!isEmbedded || embeddedBridge !== null, readInfo)
   const [conversationOpen, setConversationOpen] = useState(false)
   const [infoOpen, setInfoOpen] = useState(false)
-  const [info, setInfo] = useState<CaveInfoSnapshot | null>(null)
-  const [infoError, setInfoError] = useState<string | null>(null)
   const [interactionBusy, setInteractionBusy] = useState(false)
   const [contextMenu, setContextMenu] = useState<{ nodeId: string; x: number; y: number } | null>(null)
   const [askNodeId, setAskNodeId] = useState<string | null>(null)
@@ -232,46 +237,22 @@ function ArchitectureApp({
     return () => window.removeEventListener('resize', refreshForViewport)
   }, [updateNodeReadability])
 
-  const scheduleFitView = useCallback((focusNodeIds?: ReadonlySet<string>) => {
+  const fitGraph = useCallback((focusNodeIds?: ReadonlySet<string>, duration = 240, maxZoom = 0.78) => {
+    const instance = flowInstance.current
+    const canvas = canvasFrame.current
+    if (instance === null || canvas === null) return
+    const viewport = architectureViewportForNodes(instance.getNodes(), canvas.clientWidth, canvas.clientHeight, focusNodeIds, maxZoom)
+    if (viewport !== null) void instance.setViewport(viewport, { duration })
+  }, [])
+
+  const scheduleFitView = useCallback((focusNodeIds?: ReadonlySet<string>, initial = false) => {
     let settledFrame = 0
     let settleTimer = 0
     const renderedFrame = window.requestAnimationFrame(() => {
       settledFrame = window.requestAnimationFrame(() => {
         settleTimer = window.setTimeout(() => {
-          const instance = flowInstance.current
-          if (instance === null) return
-          const focusNodes = focusNodeIds === undefined
-            ? undefined
-            : [...document.querySelectorAll<HTMLElement>('.canvas-frame .react-flow__node')]
-                .filter((node) => focusNodeIds.has(node.dataset.id ?? ''))
-          if (focusNodes !== undefined && focusNodes.length > 0) {
-            const canvas = document.querySelector<HTMLElement>('.canvas-frame .react-flow')
-            if (canvas === null) return
-            const canvasRect = canvas.getBoundingClientRect()
-            const currentViewport = instance.getViewport()
-            const screenBounds = focusNodes.map((node) => node.getBoundingClientRect())
-            const left = Math.min(...screenBounds.map((bounds) => bounds.left))
-            const top = Math.min(...screenBounds.map((bounds) => bounds.top))
-            const right = Math.max(...screenBounds.map((bounds) => bounds.right))
-            const bottom = Math.max(...screenBounds.map((bounds) => bounds.bottom))
-            const viewport = getViewportForBounds(
-              {
-                x: (left - canvasRect.left - currentViewport.x) / currentViewport.zoom,
-                y: (top - canvasRect.top - currentViewport.y) / currentViewport.zoom,
-                width: (right - left) / currentViewport.zoom,
-                height: (bottom - top) / currentViewport.zoom,
-              },
-              canvas.clientWidth,
-              canvas.clientHeight,
-              0.1,
-              graphFitOptions.maxZoom,
-              graphFitOptions.padding,
-            )
-            void instance.setViewport(viewport, { duration: graphFitOptions.duration })
-          } else {
-            void instance.fitView(graphFitOptions)
-          }
-        }, 120)
+          fitGraph(focusNodeIds, initial ? 0 : 240, initial ? 0.72 : 0.78)
+        }, initial ? 0 : 120)
       })
     })
 
@@ -280,7 +261,7 @@ function ArchitectureApp({
       window.cancelAnimationFrame(settledFrame)
       window.clearTimeout(settleTimer)
     }
-  }, [])
+  }, [fitGraph])
 
   useEffect(() => {
     let active = true
@@ -323,22 +304,6 @@ function ArchitectureApp({
       }
     }
   }, [browserWorkspaceId])
-
-  useEffect(() => {
-    const controller = new AbortController()
-    const refresh = () => {
-      void (hostBridge?.readInfo() ?? readCaveInfo(controller.signal))
-        .then((next) => { setInfo(next); setInfoError(null) })
-        .catch((reason: unknown) => {
-          if (!controller.signal.aborted) setInfoError(
-            reason instanceof Error ? reason.message : 'CAVE information is unavailable.',
-          )
-        })
-    }
-    refresh()
-    const interval = window.setInterval(refresh, 60_000)
-    return () => { controller.abort(); window.clearInterval(interval) }
-  }, [hostBridge])
 
   const snapshot = liveSnapshot?.snapshot ?? null
   const workIndicatorContext = useMemo(
@@ -393,7 +358,7 @@ function ArchitectureApp({
       hideTests: presentationHidesTests,
       hideExternalPackages: presentationHidesExternalPackages,
       expandedNodeIds: presentationExpansion.expandedNodeIds,
-      revealedNodeIds: presentationAutoViewPlan?.revealedNodeIds,
+      revealedNodeIds: searchReveal ?? presentationAutoViewPlan?.revealedNodeIds,
     }),
     [
       presentationHidesExternalPackages,
@@ -401,6 +366,7 @@ function ArchitectureApp({
       presentationExpansion.expandedNodeIds,
       presentationAutoViewPlan?.revealedNodeIds,
       presentationProjectionLevel,
+      searchReveal,
       snapshot,
     ],
   )
@@ -440,20 +406,21 @@ function ArchitectureApp({
     ],
   )
   const hierarchyFitNodeIds = useMemo(
-    () => presentationAutoViewPlan !== null
+    () => searchReveal ?? (presentationAutoViewPlan !== null
       ? presentationAutoViewPlan.fitNodeIds
       : hierarchyPresentation === null || hierarchyExpansion.focusNodeId === null
         ? undefined
         : new Set(projectedSnapshot?.graph.nodes
             .filter((node) => !hierarchyPresentation.dimmedNodeIds.has(node.id))
-            .map((node) => node.id) ?? []),
-    [hierarchyExpansion.focusNodeId, hierarchyPresentation, presentationAutoViewPlan, projectedSnapshot],
+            .map((node) => node.id) ?? [])),
+    [hierarchyExpansion.focusNodeId, hierarchyPresentation, presentationAutoViewPlan, projectedSnapshot, searchReveal],
   )
   const hierarchyFitNodeIdsRef = useRef(hierarchyFitNodeIds)
   hierarchyFitNodeIdsRef.current = hierarchyFitNodeIds
 
   const toggleNodeExpansion = useCallback((nodeId: string) => {
     if (snapshot === null) return
+    setSearchReveal(null)
     pendingFit.current = true
     if (projectionMode === 'Auto') {
       setAutoViewState(pauseAutoView)
@@ -551,6 +518,7 @@ function ArchitectureApp({
       )
     })
   }, [
+    graphMode,
     hierarchyPresentation,
     indicatorSnapshot,
     isMobileProjectView,
@@ -678,8 +646,13 @@ function ArchitectureApp({
 
   const selectGraphMode = (mode: GraphMode) => {
     setWorkspaceSurface('graph')
-    setGraphMode(mode)
-    scheduleFitView()
+    if (mode === graphMode) {
+      scheduleFitView()
+    } else {
+      setSearchReveal(null)
+      pendingFit.current = true
+      setGraphMode(mode)
+    }
     if (mode === 'Live' && indicatorSnapshot !== null) {
       const activeNodeId = [...createAgentNodeDecorations(indicatorSnapshot)]
         .find(([, decorations]) => (
@@ -692,6 +665,7 @@ function ArchitectureApp({
   }
 
   const selectProjectionMode = (mode: ProjectionMode) => {
+    setSearchReveal(null)
     setProjectionMode(mode)
     if (mode === 'Auto') {
       setAutoViewState(resumeAutoView)
@@ -707,11 +681,13 @@ function ArchitectureApp({
   }
 
   const toggleTests = () => {
+    setSearchReveal(null)
     pendingFit.current = true
     setHideTests((current) => !current)
   }
 
   const toggleExternalPackages = () => {
+    setSearchReveal(null)
     pendingFit.current = true
     setHideExternalPackages((current) => !current)
   }
@@ -723,9 +699,23 @@ function ArchitectureApp({
   }
 
   const collapseAllHierarchy = () => {
-    if (hierarchyExpansion.expandedNodeIds.size === 0) return
+    if (hierarchyExpansion.expandedNodeIds.size === 0 && searchReveal === null) return
     pendingFit.current = true
+    setSearchReveal(null)
     setHierarchyExpansion(collapseHierarchyExpansion())
+  }
+
+  const revealSearchResult = (nodeId: string) => {
+    if (projectionMode === 'Auto') {
+      setAutoViewState(pauseAutoView)
+      setProjectionLevel(presentationProjectionLevel)
+      setHierarchyExpansion(presentationExpansion)
+    }
+    pendingFit.current = true
+    setSearchReveal(new Set([nodeId]))
+    setContextMenu(null)
+    setSelectedNodeId(nodeId)
+    setDetailPanelOpen(true)
   }
 
   const resetVisibleWorkIndicators = () => {
@@ -1083,6 +1073,8 @@ function ArchitectureApp({
           {workspaceSurface === 'graph' && (
             <>
           <span className="mode-separator" />
+          {!isMobileProjectView && <ArchitectureFind graph={snapshot?.graph ?? null} hideTests={hideTests}
+            hideExternalPackages={hideExternalPackages} onSelect={revealSearchResult} />}
           <div className="projection-controls" role="group" aria-label="Semantic zoom level">
             <Layers3 size={14} aria-hidden="true" />
             <button
@@ -1105,8 +1097,8 @@ function ArchitectureApp({
             <button
               className="collapse-hierarchy"
               type="button"
-              disabled={hierarchyExpansion.expandedNodeIds.size === 0}
-              title={hierarchyExpansion.expandedNodeIds.size === 0
+              disabled={hierarchyExpansion.expandedNodeIds.size === 0 && searchReveal === null}
+              title={hierarchyExpansion.expandedNodeIds.size === 0 && searchReveal === null
                 ? 'Expand a project or namespace to enable collapse all'
                 : 'Collapse every expanded project and namespace'}
               onClick={collapseAllHierarchy}
@@ -1281,6 +1273,7 @@ function ArchitectureApp({
               onInit={(instance) => {
                 flowInstance.current = instance
                 updateNodeReadability(instance.getZoom())
+                scheduleFitView(hierarchyFitNodeIdsRef.current, true)
               }}
               onNodesChange={(changes) =>
                 setNodes((current) => changes.applyTo(current))
@@ -1312,12 +1305,11 @@ function ArchitectureApp({
                   projectionMode === 'Auto'
                   && autoViewState.committedPlan === null
                   && hierarchyExpansion.focusNodeId === null
+                  && searchReveal === null
                 ) {
                   setProjectionLevel((current) => nextAutoProjectionLevel(viewport.zoom, current))
                 }
               }}
-              fitView
-              fitViewOptions={{ padding: graphFitOptions.padding, maxZoom: 0.72 }}
               elevateEdgesOnSelect={false}
               minZoom={0.1}
               maxZoom={1.8}
@@ -1329,7 +1321,11 @@ function ArchitectureApp({
                 nodeColor={(node) => miniMapNodeColor(node.data as ArchitectureNodeData, graphMode)}
                 maskColor="var(--minimap-mask)"
               />
-              <Controls className="cave-controls" position="top-left" showInteractive={false} />
+              <Controls className="cave-controls" position="top-left" showInteractive={false} showFitView={false}>
+                <ControlButton type="button" aria-label="Fit View" title="Fit View" onClick={() => fitGraph()}>
+                  <Maximize aria-hidden="true" />
+                </ControlButton>
+              </Controls>
             </ReactFlow>
           )}
 
@@ -1490,7 +1486,7 @@ function DetailPanel({
     .map((candidate) => [candidate.id, candidate])).values()]
   const visual = node === null ? null : architectureNodeVisual(node)
   const DetailIcon = visual?.Icon ?? Boxes
-  const documentation = node === null ? null : nodeDocumentationSummary(node)
+  const documentation = node === null ? null : nodeDocumentationPreview(node)
 
   return (
     <aside className="detail-panel">
@@ -1509,10 +1505,11 @@ function DetailPanel({
           </div>
           <span className="detail-type">{visual?.label}</span>
           <h2>{node.name}</h2>
-          <section className={`detail-documentation ${node.description?.trim() ? '' : 'is-empty'}`}>
+          <NodeDeclarationDetails key={node.id} node={node} />
+          {documentation && <section className="detail-documentation">
             <header><BookOpen size={13} /> Documentation</header>
             <p>{documentation}</p>
-          </section>
+          </section>}
 
           {graphMode === 'Changes' ? (
             <dl className="metric-grid metric-grid--git">
@@ -1521,13 +1518,13 @@ function DetailPanel({
               <div><dt>Deletions</dt><dd className="metric-deletion">−{gitDelta?.deletions ?? 0}</dd></div>
             </dl>
           ) : graphMode === 'Live' ? (
-            <dl className="metric-grid">
+            (nodeAgents.length > 0 || incoming > 0 || outgoing > 0) && <dl className="metric-grid">
               <div><dt>Agents</dt><dd>{nodeAgents.length}</dd></div>
               <div><dt>Inputs</dt><dd>{outgoing}</dd></div>
               <div><dt>Outputs</dt><dd>{incoming}</dd></div>
             </dl>
           ) : (
-            <dl className="metric-grid">
+            (children > 0 || incoming > 0 || outgoing > 0) && <dl className="metric-grid">
               <div><dt>Children</dt><dd>{children}</dd></div>
               <div><dt>Incoming</dt><dd>{incoming}</dd></div>
               <div><dt>Outgoing</dt><dd>{outgoing}</dd></div>
@@ -1602,12 +1599,6 @@ function DetailPanel({
             <p>{snapshot?.metadata.sourceKind === 'CodeGraph' ? 'Projected from indexed declarations and semantic relations in the current workspace.' : 'Acceptance-spike data; it is not presented as a live workspace observation.'}</p>
           </div>
 
-          {graphMode !== 'Live' && (
-            <div className="intent-placeholder">
-              <span>Recorded intent</span>
-              <p>No agent-authored rationale has been recorded for this node.</p>
-            </div>
-          )}
         </>
       )}
     </aside>
@@ -1788,9 +1779,15 @@ function ErrorState({ message }: { message: string }) {
   )
 }
 
+const followHomeMedia = '(max-width: 760px), (pointer: coarse) and (orientation: landscape) and (max-height: 480px) and (max-width: 1024px)'
+
 function App() {
   const isEmbedded = window.parent !== window
-  const selectedWorkspaceId = new URLSearchParams(window.location.search).get('workspace')?.trim() || null
+  const { pathname, search } = window.location
+  const selectedWorkspaceId = new URLSearchParams(search).get('workspace')?.trim() || null
+  if (!isEmbedded && pathname === '/' && search === '' && window.matchMedia?.(followHomeMedia).matches) {
+    return <MachineActivityPage phoneHome />
+  }
   if (!isEmbedded && window.location.pathname === '/activity/light') {
     return <AgentFlowLightPage />
   }

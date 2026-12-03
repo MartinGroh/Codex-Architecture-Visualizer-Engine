@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using Cave.Application;
 using Cave.Domain;
 
@@ -9,16 +10,24 @@ namespace Cave.Infrastructure.Conversation;
 public sealed class CodexConversationBridge : IConversationControl, IDisposable
 {
     private static readonly TimeSpan ScanInterval = TimeSpan.FromSeconds(1);
-    // Idle reconciliation discovers cross-process hooks; browser submissions wake the semaphore immediately.
-    private static readonly TimeSpan IdleScanInterval = TimeSpan.FromSeconds(15);
+    private static readonly TimeSpan OwnerWaitInterval = TimeSpan.FromSeconds(5);
+    // This discovers recoverable receipts after interruption. A browser submission wakes the same owner immediately.
+    private static readonly TimeSpan IdleScanInterval = TimeSpan.FromSeconds(30);
     private const int MaxMessageLength = 32_768;
     private readonly IWorkspaceCatalogStore _catalogStore;
     private readonly ICodexTaskLocator _taskLocator;
     private readonly IConversationStore _conversationStore;
     private readonly ICodexTurnRunner _turnRunner;
+    private readonly TimeProvider _timeProvider;
     private readonly ConversationControlJournal _journal;
     private readonly SemaphoreSlim _wake = new(0, 1);
+    private static readonly StringComparer RootComparer = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
+    private readonly ConcurrentDictionary<string, byte> _requestedRoots = new(RootComparer);
     private readonly string _instanceId = Guid.NewGuid().ToString("N");
+    private int _delivering;
+
+    /// <summary>Reports whether this host is currently handling a claimed or claimable exact reply.</summary>
+    public bool IsDelivering => Volatile.Read(ref _delivering) != 0;
 
     /// <summary>Initializes the canonical browser-to-Codex task bridge.</summary>
     public CodexConversationBridge(
@@ -32,7 +41,8 @@ public sealed class CodexConversationBridge : IConversationControl, IDisposable
         _taskLocator = taskLocator;
         _conversationStore = conversationStore;
         _turnRunner = turnRunner;
-        _journal = new ConversationControlJournal(timeProvider);
+        _timeProvider = timeProvider;
+        _journal = new ConversationControlJournal(timeProvider, conversationStore);
     }
 
     /// <inheritdoc />
@@ -48,8 +58,41 @@ public sealed class CodexConversationBridge : IConversationControl, IDisposable
         string workspaceRoot, string sessionId, string text, CancellationToken cancellationToken) =>
         QueueCoreAsync(workspaceRoot, sessionId, text, explicitChat: true, cancellationToken);
 
+    /// <inheritdoc />
+    public async Task<bool> CanPickUpChatReplyAsync(string workspaceRoot, string sessionId, CancellationToken cancellationToken)
+    {
+        var binding = await _taskLocator.ResolveExactAsync(workspaceRoot, sessionId, cancellationToken).ConfigureAwait(false);
+        return CanOfferPickup(workspaceRoot, sessionId, binding);
+    }
+
+    /// <inheritdoc />
+    public Task<ConversationDelivery> QueueActivePickupAsync(
+        string workspaceRoot, string sessionId, string text, CancellationToken cancellationToken) =>
+        QueueCoreAsync(workspaceRoot, sessionId, text, explicitChat: true, cancellationToken, pickupWhileWorking: true);
+
+    private bool CanOfferPickup(string workspaceRoot, string sessionId, CodexTaskBinding? binding)
+    {
+        var now = _timeProvider.GetUtcNow();
+        return !OperatingSystem.IsMacOS() && binding is { SupportsActivePickup: true } && binding.SessionId == sessionId
+            && binding.ObservedAtUtc <= now && binding.HasRecentOwnerTurn(now) && !CanSteerChat(workspaceRoot, sessionId);
+    }
+
+    /// <inheritdoc />
+    public bool CanSteerChat(string workspaceRoot, string sessionId) =>
+        _turnRunner.GetOwnedTurnId(workspaceRoot, sessionId) is not null;
+
+    /// <inheritdoc />
+    public async Task<bool> HasRecentChatOwnerAsync(string workspaceRoot, string sessionId, CancellationToken cancellationToken)
+    {
+        var binding = await _taskLocator.ResolveExactAsync(workspaceRoot, sessionId, cancellationToken).ConfigureAwait(false);
+        // Recent hook evidence permits queueing to a live, even ephemeral owner. It never
+        // releases writer ownership, which still requires terminal evidence in the bridge.
+        return binding is not null && binding.SessionId == sessionId && binding.HasRecentOwnerTurn(_timeProvider.GetUtcNow());
+    }
+
     private async Task<ConversationDelivery> QueueCoreAsync(
-        string workspaceRoot, string expectedSessionId, string text, bool explicitChat, CancellationToken cancellationToken)
+        string workspaceRoot, string expectedSessionId, string text, bool explicitChat, CancellationToken cancellationToken,
+        bool pickupWhileWorking = false)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(workspaceRoot);
         ArgumentException.ThrowIfNullOrWhiteSpace(expectedSessionId);
@@ -81,24 +124,36 @@ public sealed class CodexConversationBridge : IConversationControl, IDisposable
                 "The workspace is now bound to a different Codex task. Refresh before sending.");
         }
 
+        if (pickupWhileWorking && (sharing.AgentChatPeriod is null || !CanOfferPickup(workspaceRoot, binding.SessionId, binding)))
+            throw new CodexTaskConflictException("This turn no longer supports active pickup. Refresh, or queue the reply normally.");
+
         var envelope = await _journal.QueueSingleFlightAsync(
             workspaceRoot,
             binding.SessionId,
             normalizedText,
-            cancellationToken, allowBehindRunning: explicitChat).ConfigureAwait(false);
+            cancellationToken, allowBehindRunning: explicitChat, pickup: pickupWhileWorking
+                ? new(binding.TurnId!, sharing.AgentChatPeriod!.Id)
+                : null).ConfigureAwait(false);
         if (envelope.Record.State == ConversationDeliveryState.Completed)
         {
-            return ToDelivery(envelope.Record);
+            return ConversationControlJournal.ToDelivery(envelope.Record);
         }
 
-        if (!explicitChat)
+        try
         {
-            await _journal.WriteStatusAsync(
-                workspaceRoot, binding.SessionId, binding.TurnId, ConversationControlState.Queued,
-                canSend: false, error: null, cancellationToken).ConfigureAwait(false);
+            if (!explicitChat)
+            {
+                await _journal.WriteStatusAsync(
+                    workspaceRoot, binding.SessionId, binding.TurnId, ConversationControlState.Queued,
+                    canSend: false, error: null, cancellationToken).ConfigureAwait(false);
+            }
         }
-        Wake();
-        return ToDelivery(envelope.Record);
+        finally
+        {
+            // The receipt is already durable even when the HTTP caller leaves before the status write.
+            Wake(workspaceRoot);
+        }
+        return ConversationControlJournal.ToDelivery(envelope.Record);
     }
 
     /// <inheritdoc />
@@ -140,13 +195,14 @@ public sealed class CodexConversationBridge : IConversationControl, IDisposable
             var unclaimed = claim with { Record = claim.Record with { TurnId = null } };
             await _journal.UpdateAsync(unclaimed, ConversationDeliveryState.Queued, null, null, null, CancellationToken.None)
                 .ConfigureAwait(false);
-            Wake();
+            Wake(workspaceRoot);
             throw;
         }
         catch (Exception exception) when (exception is IOException or TimeoutException or InvalidOperationException or OperationCanceledException)
         {
             const string error = "CAVE could not confirm whether Codex accepted the steer. Check the chat before submitting it again.";
-            await _journal.UpdateAsync(claim, ConversationDeliveryState.Failed, turnId, error, null, CancellationToken.None)
+            await _journal.UpdateAsync(claim, ConversationDeliveryState.Failed, turnId, error, null, CancellationToken.None,
+                outcomeUnconfirmed: true)
                 .ConfigureAwait(false);
             throw new InvalidOperationException(error, exception);
         }
@@ -193,72 +249,83 @@ public sealed class CodexConversationBridge : IConversationControl, IDisposable
     /// <param name="stoppingToken">Signals that the host is stopping.</param>
     public async Task RunAsync(CancellationToken stoppingToken)
     {
-        while (!stoppingToken.IsCancellationRequested)
+        var discovery = new ScheduledCheck(_timeProvider.GetTimestamp(), TimeSpan.Zero);
+        var waiting = new Dictionary<string, ScheduledCheck>(RootComparer);
+        try
         {
-            var interval = ScanInterval;
-            try
+            while (!stoppingToken.IsCancellationRequested)
             {
-                interval = await ScanAsync(stoppingToken).ConfigureAwait(false) ? ScanInterval : IdleScanInterval;
-            }
-            catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
-            {
-                break;
-            }
-            catch (Exception exception)
-            {
-                System.Diagnostics.Trace.TraceError(
-                    "The CAVE conversation bridge scan failed: {0}",
-                    exception);
-            }
+                var now = _timeProvider.GetTimestamp();
+                var due = new HashSet<string>(RootComparer);
+                if (Remaining(discovery, now) <= TimeSpan.Zero)
+                {
+                    var interval = IdleScanInterval;
+                    try
+                    {
+                        var catalog = await _catalogStore.ReadAsync(stoppingToken).ConfigureAwait(false);
+                        foreach (var entry in catalog.Entries)
+                            if (!waiting.ContainsKey(entry.WorkspaceRoot)) due.Add(entry.WorkspaceRoot);
+                    }
+                    catch (Exception exception) when (exception is not OperationCanceledException || !stoppingToken.IsCancellationRequested)
+                    {
+                        System.Diagnostics.Trace.TraceError("The CAVE conversation bridge could not discover queued work: {0}", exception);
+                        interval = OwnerWaitInterval;
+                    }
+                    discovery = new(_timeProvider.GetTimestamp(), interval);
+                }
 
-            try
-            {
-                using var timer = new CancellationTokenSource(interval);
-                using var linked = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken, timer.Token);
-                await _wake.WaitAsync(linked.Token).ConfigureAwait(false);
-            }
-            catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
-            {
-                break;
-            }
-            catch (OperationCanceledException) when (!stoppingToken.IsCancellationRequested)
-            {
+                foreach (var root in _requestedRoots.Keys)
+                    if (_requestedRoots.TryRemove(root, out _)) due.Add(root);
+                foreach (var (root, check) in waiting)
+                    if (Remaining(check, now) <= TimeSpan.Zero) due.Add(root);
+
+                foreach (var root in due)
+                {
+                    waiting.Remove(root);
+                    if (!Directory.Exists(root)) continue;
+                    TimeSpan? interval;
+                    try
+                    {
+                        interval = await ProcessWorkspaceAsync(root, stoppingToken).ConfigureAwait(false);
+                    }
+                    catch (Exception exception) when (exception is not OperationCanceledException || !stoppingToken.IsCancellationRequested)
+                    {
+                        System.Diagnostics.Trace.TraceError("The CAVE conversation bridge could not check queued work: {0}", exception);
+                        interval = OwnerWaitInterval;
+                    }
+                    if (interval is { } next) waiting[root] = new(_timeProvider.GetTimestamp(), next);
+                }
+
+                now = _timeProvider.GetTimestamp();
+                var delay = Remaining(discovery, now);
+                foreach (var check in waiting.Values)
+                {
+                    var until = Remaining(check, now);
+                    if (until < delay) delay = until;
+                }
+                await _wake.WaitAsync(delay < TimeSpan.Zero ? TimeSpan.Zero : delay, stoppingToken).ConfigureAwait(false);
             }
         }
+        catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { }
     }
 
-    private async Task<bool> ScanAsync(CancellationToken cancellationToken)
-    {
-        var catalog = await _catalogStore.ReadAsync(cancellationToken).ConfigureAwait(false);
-        var needsAttention = false;
-        foreach (var workspace in catalog.Entries.Where(item => Directory.Exists(item.WorkspaceRoot)))
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            needsAttention |= await ProcessWorkspaceAsync(workspace.WorkspaceRoot, cancellationToken).ConfigureAwait(false);
-        }
-        return needsAttention;
-    }
+    private readonly record struct ScheduledCheck(long StartedAt, TimeSpan Interval);
 
-    private async Task<bool> ProcessWorkspaceAsync(string workspaceRoot, CancellationToken cancellationToken)
+    private TimeSpan Remaining(ScheduledCheck check, long now) =>
+        check.Interval - _timeProvider.GetElapsedTime(check.StartedAt, now);
+
+    private async Task<TimeSpan?> ProcessWorkspaceAsync(string workspaceRoot, CancellationToken cancellationToken)
     {
-        var pending = await ConversationControlJournal.ReadPendingAsync(
+        var pending = await _journal.ReadPendingAsync(
                 workspaceRoot,
                 _instanceId,
                 cancellationToken)
             .ConfigureAwait(false);
-        var binding = await (pending.Count == 0
-                ? _taskLocator.ResolveForReconciliationAsync(workspaceRoot, cancellationToken)
-                : _taskLocator.ResolveAsync(workspaceRoot, cancellationToken))
-            .ConfigureAwait(false);
+        if (pending.Count == 0) return null;
+
+        var binding = await _taskLocator.ResolveAsync(workspaceRoot, cancellationToken).ConfigureAwait(false);
         if (binding is null)
         {
-            if (pending.Count == 0)
-            {
-                // No hook-bound task and no recoverable work means there is nothing to persist.
-                // This also keeps read-only/catalog-only workspaces free of bridge churn.
-                return false;
-            }
-
             await _journal.WriteStatusAsync(
                 workspaceRoot,
                 sessionId: null,
@@ -267,29 +334,7 @@ public sealed class CodexConversationBridge : IConversationControl, IDisposable
                 canSend: false,
                 "No exact Codex task has been observed for this workspace yet.",
                 cancellationToken).ConfigureAwait(false);
-            return true;
-        }
-
-        if (pending.Count == 0)
-        {
-            if (await ConversationControlJournal.IsOwnerHookDeliveryRunningAsync(
-                    workspaceRoot,
-                    binding.SessionId,
-                    cancellationToken)
-                .ConfigureAwait(false))
-            {
-                return true;
-            }
-
-            await _journal.WriteStatusAsync(
-                workspaceRoot,
-                binding.SessionId,
-                binding.TurnId,
-                ConversationControlState.Ready,
-                canSend: true,
-                error: null,
-                cancellationToken).ConfigureAwait(false);
-            return binding.IsActive;
+            return IdleScanInterval;
         }
 
         // Another chat can become the latest workspace activity while this envelope waits.
@@ -304,9 +349,9 @@ public sealed class CodexConversationBridge : IConversationControl, IDisposable
             {
                 await _journal.UpdateAsync(candidate, ConversationDeliveryState.Failed, candidate.Record.TurnId,
                     "CAVE no longer has an exact task binding for this message.", null, cancellationToken).ConfigureAwait(false);
-                return true;
+                return ScanInterval;
             }
-            // An active desktop-owned chat can wait for its own Stop hook while a
+            // A chat with an active Codex owner can wait for its own Stop hook while a
             // different, idle chat in this workspace is ready for App Server delivery.
             var canProcess = !exact.IsActive || candidate.Record.State == ConversationDeliveryState.Running;
             if (candidate == pending[0] || canProcess)
@@ -329,8 +374,8 @@ public sealed class CodexConversationBridge : IConversationControl, IDisposable
                 canSend: true,
                 error: null,
                 cancellationToken).ConfigureAwait(false);
-            Wake();
-            return true;
+            Wake(workspaceRoot);
+            return ScanInterval;
         }
 
         if (envelope.Record.State == ConversationDeliveryState.Failed)
@@ -356,27 +401,43 @@ public sealed class CodexConversationBridge : IConversationControl, IDisposable
                 envelope.Record.TurnId,
                 error,
                 bridgeInstanceId: null,
-                cancellationToken).ConfigureAwait(false);
+                cancellationToken, outcomeUnconfirmed: true).ConfigureAwait(false);
             await WriteFailedStatusAsync(workspaceRoot, binding, envelope.Record.Error!, cancellationToken)
                 .ConfigureAwait(false);
-            return true;
+            return ScanInterval;
         }
 
         if (binding.IsActive)
         {
+            const string diagnostic = CodexTaskBinding.ActiveOwnerWait;
+            if (string.IsNullOrWhiteSpace(envelope.Record.Error)
+                && !await _journal.TrySetQueuedDiagnosticAsync(envelope, diagnostic, cancellationToken).ConfigureAwait(false))
+            {
+                return ScanInterval;
+            }
+
             await _journal.WriteStatusAsync(
                 workspaceRoot,
                 binding.SessionId,
                 binding.TurnId,
                 ConversationControlState.Queued,
                 canSend: false,
-                "Waiting for the desktop-owned Codex turn to finish.",
+                diagnostic,
                 cancellationToken).ConfigureAwait(false);
-            return true;
+            // The native owner can claim immediately on Stop. Check only this workspace for missed release evidence.
+            return binding.HasRecentOwnerTurn(_timeProvider.GetUtcNow()) ? OwnerWaitInterval : IdleScanInterval;
         }
 
-        await RunDeliveryAsync(workspaceRoot, binding, envelope, cancellationToken).ConfigureAwait(false);
-        return true;
+        Volatile.Write(ref _delivering, 1);
+        try
+        {
+            await RunDeliveryAsync(workspaceRoot, binding, envelope, cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            Volatile.Write(ref _delivering, 0);
+        }
+        return ScanInterval;
     }
 
     private async Task RunDeliveryAsync(
@@ -390,7 +451,7 @@ public sealed class CodexConversationBridge : IConversationControl, IDisposable
         if (claimed is null)
         {
             // The owner Stop hook claimed the queued message after this scan read it.
-            // It is already entering the exact desktop-owned task and must not be replayed.
+            // It is already entering the exact Codex-owned task and must not be replayed.
             return;
         }
 
@@ -445,9 +506,9 @@ public sealed class CodexConversationBridge : IConversationControl, IDisposable
                 canSend: true,
                 error: null,
                 cancellationToken).ConfigureAwait(false);
-            Wake();
+            Wake(workspaceRoot);
         }
-        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested && envelope.Record.TurnId is null)
         {
             using var recoveryTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(2));
             await _journal.UpdateAsync(
@@ -481,19 +542,29 @@ public sealed class CodexConversationBridge : IConversationControl, IDisposable
         }
         catch (Exception exception)
         {
+            if (envelope.Record.State == ConversationDeliveryState.Completed)
+                throw; // A later status update cannot undo the durable completion.
+
             System.Diagnostics.Trace.TraceError(
                 "CAVE could not deliver browser message {0} to Codex task {1}: {2}",
                 envelope.Record.MessageId,
                 binding.SessionId,
                 exception);
+            var uncertain = exception as CodexTurnOutcomeUncertainException;
+            if (uncertain is null && exception is OperationCanceledException && envelope.Record.TurnId is { } acceptedTurn)
+                uncertain = new CodexTurnOutcomeUncertainException(acceptedTurn, exception);
+            var error = uncertain?.Message ?? exception.Message;
+            // The request/host token may already be canceled. Preserve the receipt independently
+            // so a possible native acceptance is never turned back into a queued send.
+            using var receiptDeadline = new CancellationTokenSource(TimeSpan.FromSeconds(2));
             envelope = await _journal.UpdateAsync(
                 envelope,
                 ConversationDeliveryState.Failed,
-                envelope.Record.TurnId,
-                exception.Message,
+                uncertain?.TurnId ?? envelope.Record.TurnId,
+                error,
                 bridgeInstanceId: null,
-                cancellationToken).ConfigureAwait(false);
-            await WriteFailedStatusAsync(workspaceRoot, binding, exception.Message, cancellationToken)
+                receiptDeadline.Token, outcomeUnconfirmed: uncertain is not null).ConfigureAwait(false);
+            await WriteFailedStatusAsync(workspaceRoot, binding, error, receiptDeadline.Token)
                 .ConfigureAwait(false);
         }
     }
@@ -512,22 +583,14 @@ public sealed class CodexConversationBridge : IConversationControl, IDisposable
             error,
             cancellationToken);
 
-    private void Wake()
+    private void Wake(string workspaceRoot)
     {
+        if (!_requestedRoots.TryAdd(workspaceRoot, 0)) return;
         if (_wake.CurrentCount == 0)
         {
             _wake.Release();
         }
     }
-
-    private static ConversationDelivery ToDelivery(ConversationControlJournal.DeliveryRecord record) => new(
-        record.MessageId,
-        record.SessionId,
-        record.TurnId,
-        record.State,
-        record.QueuedAtUtc,
-        record.UpdatedAtUtc,
-        record.Error);
 
     /// <inheritdoc />
     public void Dispose()

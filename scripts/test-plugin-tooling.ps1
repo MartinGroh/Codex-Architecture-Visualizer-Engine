@@ -42,6 +42,60 @@ function Test-Mutation([scriptblock] $Mutation, [scriptblock] $Check = { Test-Fi
     Assert-Rejected $Check $Message
 }
 
+function Test-ViewerDirectoryPublication {
+    $definitions = @('Test-PathBelow', 'Move-StableCaveViewerAside', 'Deploy-StableCaveViewer')
+    $tokens = $null
+    $parseErrors = $null
+    $installer = [Management.Automation.Language.Parser]::ParseFile(
+        (Join-Path $PSScriptRoot 'install-local-plugin.ps1'), [ref] $tokens, [ref] $parseErrors)
+    Assert-Equal $parseErrors.Count 0 'Installer parses.'
+    $functions = $installer.FindAll({ param($node)
+        $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -in $definitions
+    }, $false)
+    Assert-Equal $functions.Count $definitions.Count 'Canonical installer functions are exercised.'
+    . ([scriptblock]::Create(($functions.Extent.Text -join "`n")))
+
+    $machineCaveRoot = Join-Path $testRoot 'machine'
+    $machineViewerRoot = Join-Path $machineCaveRoot 'viewer'
+    $machineViewerExecutable = Join-Path $machineViewerRoot 'Cave.Host.exe'
+    $ViewerOnly = $true
+    $state = @{ FailedBuild = ''; Starts = [Collections.Generic.List[string]]::new() }
+    function Stop-CaveViewerSupervisors { throw 'Viewer-only installation targeted an MCP supervisor.' }
+    function Stop-CurrentCaveViewer {
+        $staging = @(Get-ChildItem -LiteralPath $machineCaveRoot -Directory -Filter 'viewer-stage-*')
+        if (!$state.Starts.Count) {
+            Assert-Equal $staging.Count 1 'Initial promotion has prepared its sibling directory.'
+            Assert-Equal (Test-Path -LiteralPath (Join-Path $staging[0].FullName 'wwwroot/index.html')) $true 'The whole payload is present before stopping the viewer.'
+        }
+    }
+    function Start-InstalledCaveViewer([string] $ExpectedVersion) {
+        $state.Starts.Add($ExpectedVersion)
+        Assert-Equal (Get-Item -LiteralPath $machineViewerExecutable).VersionInfo.ProductVersion $ExpectedVersion 'The promoted listener starts with the expected executable version.'
+        if ($ExpectedVersion -eq $state.FailedBuild) { throw 'Controlled health failure.' }
+    }
+    function New-ViewerFixture([string] $Label, [string] $Executable) {
+        $root = Join-Path $testRoot $Label
+        New-Item -ItemType Directory -Path (Join-Path $root 'wwwroot') -Force | Out-Null
+        Copy-Item -LiteralPath $Executable -Destination (Join-Path $root 'Cave.Host.exe')
+        [IO.File]::WriteAllText((Join-Path $root 'Cave.Host.dll'), $Label)
+        [IO.File]::WriteAllText((Join-Path $root 'wwwroot/index.html'), $Label)
+        return $root
+    }
+    $previous = New-ViewerFixture 'previous' (Join-Path $env:SystemRoot 'System32/cmd.exe')
+    $candidate = New-ViewerFixture 'candidate' (Join-Path $PSHOME 'pwsh.exe')
+    $candidateVersion = (Get-Item -LiteralPath (Join-Path $candidate 'Cave.Host.exe')).VersionInfo.ProductVersion
+    Deploy-StableCaveViewer -SourceRoot $previous
+    $previousVersion = $state.Starts[0]
+    $state.FailedBuild = $candidateVersion
+    Assert-Rejected { Deploy-StableCaveViewer -SourceRoot $candidate } 'Failed viewer health triggers recovery.'
+    Assert-Equal ($state.Starts -join ',') "$previousVersion,$candidateVersion,$previousVersion" 'Failed promotion restarts the previous verified build.'
+    Assert-Equal (Get-Content -LiteralPath (Join-Path $machineViewerRoot 'wwwroot/index.html') -Raw) 'previous' 'Recovery restores the complete previous payload.'
+    $state.FailedBuild = ''
+    Deploy-StableCaveViewer -SourceRoot $candidate
+    Assert-Equal (Get-Content -LiteralPath (Join-Path $machineViewerRoot 'wwwroot/index.html') -Raw) 'candidate' 'Successful promotion publishes the complete candidate.'
+    Assert-Equal @(Get-ChildItem -LiteralPath $machineCaveRoot -Directory).Count 1 'Success and recovery leave a single stable viewer directory.'
+}
+
 $originalDesktopPath = [Environment]::GetEnvironmentVariable('CODEX_CLI_PATH')
 $originalSearchPath = $env:PATH
 try {
@@ -262,6 +316,7 @@ try {
     Assert-Rejected { Set-CaveMarketplaceRegistration -Executable simulated -Plan $plan -CommandRunner $runner } 'Registration changed after reviewed preflight.'
     Assert-Equal $registrationState.Mutations.Count 0 'Changed registration is not mutated.'
 
+    if ($IsWindows) { Test-ViewerDirectoryPublication }
     Write-Host "Plugin tooling checks passed: $script:checks" -ForegroundColor Green
 }
 finally {

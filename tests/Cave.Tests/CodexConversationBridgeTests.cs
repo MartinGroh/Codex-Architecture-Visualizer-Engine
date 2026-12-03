@@ -9,6 +9,24 @@ namespace Cave.Tests;
 /// </summary>
 public sealed class CodexConversationBridgeTests : IDisposable
 {
+    /// <summary>Only an exact recent owner can accept a live hook-delivered reply without a stored native task.</summary>
+    [Fact]
+    public async Task RecognizesTheExactRecentHookOwnerSeparatelyFromSteerOwnership()
+    {
+        var task = new CodexTaskBinding("exact-chat", "active-turn", true, DateTimeOffset.UtcNow);
+        var locator = new MutableTaskLocator(task);
+        var runner = new StubTurnRunner();
+        using var bridge = CreateBridge(new FileConversationStore(), locator, runner);
+
+        Assert.True(await bridge.HasRecentChatOwnerAsync(_workspaceRoot, task.SessionId, CancellationToken.None));
+        Assert.False(bridge.CanSteerChat(_workspaceRoot, task.SessionId));
+        Assert.False(await bridge.HasRecentChatOwnerAsync(_workspaceRoot, "another-chat", CancellationToken.None));
+        locator.Binding = task with { IsActive = false };
+        Assert.False(await bridge.HasRecentChatOwnerAsync(_workspaceRoot, task.SessionId, CancellationToken.None));
+        locator.Binding = task with { ObservedAtUtc = task.ObservedAtUtc.AddHours(-1) };
+        Assert.False(await bridge.HasRecentChatOwnerAsync(_workspaceRoot, task.SessionId, CancellationToken.None));
+    }
+
     /// <summary>A queued steer is claimed once, and a definitive rejection restores queue eligibility.</summary>
     [Fact]
     public async Task QueuedReplyCanBePromotedAndIsRestoredAfterRejection()
@@ -65,6 +83,110 @@ public sealed class CodexConversationBridgeTests : IDisposable
             await deadline.CancelAsync();
             await loop.WaitAsync(TimeSpan.FromSeconds(3));
         }
+    }
+
+    /// <summary>Only the exact compatible turn can claim and acknowledge, and no claimant can read twice.</summary>
+    [Fact]
+    public async Task ActivePickupClaimsOnceAndRequiresExplicitConfirmation()
+    {
+        var clock = new PickupClock();
+        var conversations = new FileConversationStore(clock);
+        await conversations.SetSharingAsync(_workspaceRoot, true, CancellationToken.None);
+        var task = new CodexTaskBinding("exact-chat", "owner-turn", true, clock.GetUtcNow(), SupportsActivePickup: true);
+        var locator = new MutableTaskLocator(task);
+        var runner = new StubTurnRunner();
+        using var bridge = new CodexConversationBridge(new StubCatalogStore(_workspaceRoot), locator, conversations, runner, clock);
+        var pickup = new ActiveReplyPickup(clock, conversations, locator);
+        var journal = new ConversationControlJournal(clock, conversations);
+        Assert.True(await bridge.CanPickUpChatReplyAsync(_workspaceRoot, task.SessionId, CancellationToken.None));
+        Assert.False(bridge.CanSteerChat(_workspaceRoot, task.SessionId));
+
+        var receipt = await bridge.QueueActivePickupAsync(_workspaceRoot, task.SessionId, "Exact private-before-claim input", CancellationToken.None);
+        string capability = await IssuePickupCapabilityAsync();
+        Assert.Equal(ConversationDeliveryState.Queued, receipt.State);
+        Assert.Null(await pickup.RedeemAsync(_workspaceRoot, capability, true, CancellationToken.None));
+        Assert.Null(await pickup.RedeemAsync(_workspaceRoot, capability[..^1] + "c", false, CancellationToken.None));
+        Assert.Null(await pickup.RedeemAsync(Path.GetTempPath(), capability, false, CancellationToken.None));
+        locator.Binding = task with { TurnId = "other-turn" };
+        Assert.Null(await pickup.RedeemAsync(_workspaceRoot, capability, false, CancellationToken.None));
+        locator.Binding = task;
+
+        var results = await Task.WhenAll(Enumerable.Range(0, 5)
+            .Select(_ => pickup.RedeemAsync(_workspaceRoot, capability, false, CancellationToken.None)));
+        Assert.Equal("Exact private-before-claim input", Assert.Single(results.OfType<ActiveReplyPickupResult>()).Text);
+        var claimed = await conversations.ReadAsync(_workspaceRoot, CancellationToken.None);
+        var running = Assert.Single(claimed.Control.Deliveries);
+        Assert.Equal(ConversationDeliveryState.Running, running.State);
+        Assert.True(running.ActivePickup);
+        Assert.Empty(claimed.Messages);
+        Assert.Empty(await journal.ReadPendingAsync(_workspaceRoot, "new-bridge", CancellationToken.None));
+
+        var confirmed = await pickup.RedeemAsync(_workspaceRoot, capability, true, CancellationToken.None);
+        Assert.Equal(new ActiveReplyPickupResult(true, null), confirmed);
+        Assert.Equal(confirmed, await pickup.RedeemAsync(_workspaceRoot, capability, true, CancellationToken.None));
+        Assert.Null(await pickup.RedeemAsync(_workspaceRoot, capability, false, CancellationToken.None));
+        var overlay = await conversations.ReadAsync(_workspaceRoot, CancellationToken.None);
+        Assert.Equal("Exact private-before-claim input", Assert.Single(overlay.Messages).Text);
+        var completed = Assert.Single(overlay.Control.Deliveries);
+        Assert.Equal(receipt.MessageId, completed.MessageId);
+        Assert.Equal(task.TurnId, completed.TurnId);
+        Assert.Equal(ConversationDeliveryState.Completed, completed.State);
+        Assert.True(completed.ActivePickup);
+        Assert.False(runner.Started.Task.IsCompleted);
+    }
+
+    /// <summary>Revocation and owner expiry never reopen an already claimed reply.</summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ActivePickupCannotCrossASharingPeriodOrReplayAnExpiredClaim(bool claim)
+    {
+        var clock = new PickupClock();
+        var conversations = new FileConversationStore(clock);
+        await conversations.SetSharingAsync(_workspaceRoot, true, CancellationToken.None);
+        var task = new CodexTaskBinding("exact-chat", "owner-turn", true, clock.GetUtcNow(), SupportsActivePickup: true);
+        var locator = new MutableTaskLocator(task);
+        using var bridge = new CodexConversationBridge(new StubCatalogStore(_workspaceRoot), locator, conversations, new StubTurnRunner(), clock);
+        var pickup = new ActiveReplyPickup(clock, conversations, locator);
+        var journal = new ConversationControlJournal(clock, conversations);
+        await bridge.QueueActivePickupAsync(_workspaceRoot, task.SessionId, "Keep exact", CancellationToken.None);
+        string capability = await IssuePickupCapabilityAsync();
+        if (claim)
+            Assert.Equal("Keep exact", (await pickup.RedeemAsync(_workspaceRoot, capability, false, CancellationToken.None))?.Text);
+        else
+        {
+            await conversations.SetSharingAsync(_workspaceRoot, false, CancellationToken.None);
+            Assert.Null(await pickup.RedeemAsync(_workspaceRoot, capability, false, CancellationToken.None));
+            await conversations.SetSharingAsync(_workspaceRoot, true, CancellationToken.None);
+            Assert.Null(await pickup.RedeemAsync(_workspaceRoot, capability, false, CancellationToken.None));
+            var queued = Assert.Single(await journal.ReadPendingAsync(_workspaceRoot, "bridge", CancellationToken.None));
+            Assert.Null(await journal.TryClaimAsync(queued, "bridge", CancellationToken.None));
+        }
+
+        clock.Now += TimeSpan.FromMinutes(3);
+        Assert.Null(await pickup.RedeemAsync(_workspaceRoot, capability, true, CancellationToken.None));
+        Assert.Empty(await journal.ReadPendingAsync(_workspaceRoot, "restarted-bridge", CancellationToken.None));
+        var result = await conversations.ReadAsync(_workspaceRoot, CancellationToken.None);
+        Assert.Empty(result.Messages);
+        var failed = Assert.Single(result.Control.Deliveries);
+        Assert.Equal(ConversationDeliveryState.Failed, failed.State);
+        Assert.Equal(claim, failed.OutcomeUnconfirmed);
+    }
+
+    private async Task<string> IssuePickupCapabilityAsync()
+    {
+        var path = Assert.Single(Directory.GetFiles(Path.Combine(_workspaceRoot, ".cave", "conversation", "control", "active-pickup"), "*.json"));
+        var ticket = System.Text.Json.Nodes.JsonNode.Parse(await File.ReadAllTextAsync(path))!;
+        var secret = new string('a', 64);
+        ticket["tokenHash"] = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.ASCII.GetBytes(secret)));
+        await File.WriteAllTextAsync(path, ticket.ToJsonString());
+        return Path.GetFileNameWithoutExtension(path) + "." + secret;
+    }
+
+    private sealed class PickupClock : TimeProvider
+    {
+        internal DateTimeOffset Now { get; set; } = DateTimeOffset.UtcNow;
+        public override DateTimeOffset GetUtcNow() => Now;
     }
 
     // CI runs these disk-backed polling tests alongside other host tests. Keep a bounded
@@ -269,13 +391,14 @@ public sealed class CodexConversationBridgeTests : IDisposable
             "desktop-turn",
             IsActive: true,
             DateTimeOffset.UtcNow));
-        using var bridge = CreateBridge(conversations, locator, runner);
+        var catalog = new StubCatalogStore(_workspaceRoot);
+        using var bridge = new CodexConversationBridge(catalog, locator, conversations, runner, TimeProvider.System);
         using var stopping = new CancellationTokenSource(BridgeTestDeadline);
         var background = bridge.RunAsync(stopping.Token);
 
         try
         {
-            await bridge.QueueAsync(
+            var receipt = await bridge.QueueAsync(
                 _workspaceRoot,
                 "exact-task",
                 "Wait until the desktop turn ends.",
@@ -294,7 +417,15 @@ public sealed class CodexConversationBridgeTests : IDisposable
             Assert.False(runner.Started.Task.IsCompleted);
             Assert.Equal(ConversationControlState.Queued, waiting.Control.State);
             Assert.False(waiting.Control.CanSend);
-            Assert.Contains("desktop-owned", waiting.Control.Error, StringComparison.Ordinal);
+            Assert.Equal("Waiting for the current Codex turn to finish.", waiting.Control.Error);
+            var queued = Assert.Single(waiting.Control.Deliveries);
+            Assert.Equal(receipt.MessageId, queued.MessageId);
+            Assert.Equal(ConversationDeliveryState.Queued, queued.State);
+            Assert.Equal(waiting.Control.Error, queued.Error);
+
+            await Task.Delay(TimeSpan.FromMilliseconds(1250), stopping.Token);
+            Assert.Equal(1, catalog.ReadCount);
+            Assert.False(runner.Started.Task.IsCompleted);
 
             locator.Binding = locator.Binding with { IsActive = false };
             await runner.Started.Task.WaitAsync(stopping.Token);
@@ -444,10 +575,12 @@ public sealed class CodexConversationBridgeTests : IDisposable
     }
 
     /// <summary>
-    /// Verifies that stopping the machine host during a turn leaves a recoverable queued envelope.
+    /// Verifies restart only requeues a canceled delivery known to precede native submission.
     /// </summary>
-    [Fact]
-    public async Task HostRestartRecoversInterruptedDelivery()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task HostRestartRecoversOnlyPreSubmissionDelivery(bool accepted)
     {
         var conversations = new FileConversationStore();
         await conversations.SetSharingAsync(_workspaceRoot, enabled: true, CancellationToken.None);
@@ -456,7 +589,7 @@ public sealed class CodexConversationBridgeTests : IDisposable
             "desktop-turn",
             IsActive: false,
             DateTimeOffset.UtcNow));
-        var interruptedRunner = new BlockingTurnRunner();
+        var interruptedRunner = new BlockingTurnRunner(accepted);
         using (var firstBridge = CreateBridge(conversations, locator, interruptedRunner))
         using (var firstStop = new CancellationTokenSource(BridgeTestDeadline))
         {
@@ -473,9 +606,18 @@ public sealed class CodexConversationBridgeTests : IDisposable
         }
 
         var recovered = await conversations.ReadAsync(_workspaceRoot, CancellationToken.None);
-        Assert.Equal(
-            ConversationDeliveryState.Queued,
-            Assert.Single(recovered.Control.Deliveries).State);
+        var durable = Assert.Single(recovered.Control.Deliveries);
+        if (accepted)
+        {
+            Assert.Equal(ConversationDeliveryState.Failed, durable.State);
+            Assert.True(durable.OutcomeUnconfirmed);
+            Assert.Equal("bridge-turn", durable.TurnId);
+            Assert.Contains("check before sending it again", durable.Error);
+            Assert.Empty(await new ConversationControlJournal(TimeProvider.System)
+                .ReadPendingAsync(_workspaceRoot, "new-host", CancellationToken.None));
+            return;
+        }
+        Assert.Equal(ConversationDeliveryState.Queued, durable.State);
 
         var completingRunner = new StubTurnRunner();
         using var secondBridge = CreateBridge(conversations, locator, completingRunner);
@@ -493,6 +635,27 @@ public sealed class CodexConversationBridgeTests : IDisposable
 
         secondStop.Cancel();
         await secondBackground;
+    }
+
+    /// <summary>Legacy errors stay terminal and are presented with an actionable uncertainty status.</summary>
+    [Theory]
+    [InlineData("The given key was not present in the dictionary.", true)]
+    [InlineData("Codex rejected this reply before starting a turn.", false)]
+    public async Task ReadsOldReceiptsWithoutRewritingOrRequeueing(string diagnostic, bool unconfirmed)
+    {
+        var journal = new ConversationControlJournal(TimeProvider.System);
+        var token = CancellationToken.None;
+        var envelope = await journal.QueueSingleFlightAsync(_workspaceRoot, "exact-task", "Synthetic pending reply", token);
+        await journal.UpdateAsync(envelope, ConversationDeliveryState.Failed, null, diagnostic, null, token);
+        var before = await File.ReadAllBytesAsync(envelope.Path, token);
+
+        var projection = await new FileConversationStore().ReadAsync(_workspaceRoot, token);
+        var receipt = Assert.Single(projection.Control.Deliveries);
+        Assert.Equal(ConversationDeliveryState.Failed, receipt.State);
+        Assert.Equal(unconfirmed, receipt.OutcomeUnconfirmed);
+        if (unconfirmed) Assert.Contains("Check the exact chat", receipt.Error);
+        else Assert.Equal(diagnostic, receipt.Error);
+        Assert.Equal(before, await File.ReadAllBytesAsync(envelope.Path, token));
     }
 
     /// <summary>
@@ -516,7 +679,12 @@ public sealed class CodexConversationBridgeTests : IDisposable
             bridgeInstanceId: "codex-owner-hook",
             CancellationToken.None);
 
-        var pending = await ConversationControlJournal.ReadPendingAsync(
+        Assert.False(await journal.TrySetQueuedDiagnosticAsync(envelope, "Stale queue scan", CancellationToken.None));
+        var delivery = Assert.Single((await ConversationControlJournal.ReadAsync(_workspaceRoot, CancellationToken.None)).Deliveries);
+        Assert.Equal(ConversationDeliveryState.Running, delivery.State);
+        Assert.Null(delivery.Error);
+
+        var pending = await journal.ReadPendingAsync(
             _workspaceRoot,
             "new-machine-host",
             CancellationToken.None);
@@ -631,9 +799,9 @@ public sealed class CodexConversationBridgeTests : IDisposable
         var loop = bridge.RunAsync(cancellation.Token);
         try
         {
-            await locator.FirstRead.Task.WaitAsync(cancellation.Token);
             await Task.Delay(TimeSpan.FromMilliseconds(1400), cancellation.Token);
-            Assert.Equal(1, locator.Reads);
+            Assert.Equal(0, locator.Reads);
+            locator.Active = false;
             await bridge.QueueAsync(_workspaceRoot, "exact-task", "Wake idle bridge", cancellation.Token);
             await runner.Started.Task.WaitAsync(TimeSpan.FromSeconds(3), cancellation.Token);
             Assert.Equal("Wake idle bridge", runner.Text);
@@ -651,12 +819,11 @@ public sealed class CodexConversationBridgeTests : IDisposable
             throw new NotSupportedException();
 
         internal int Reads;
-        internal TaskCompletionSource FirstRead { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal bool Active { get; set; } = true;
         public Task<CodexTaskBinding?> ResolveAsync(string root, CancellationToken token)
         {
             Interlocked.Increment(ref Reads);
-            FirstRead.TrySetResult();
-            return Task.FromResult<CodexTaskBinding?>(new("exact-task", "turn-1", false, DateTimeOffset.UtcNow));
+            return Task.FromResult<CodexTaskBinding?>(new("exact-task", "turn-1", Active, DateTimeOffset.UtcNow));
         }
     }
     private CodexConversationBridge CreateBridge(
@@ -672,15 +839,21 @@ public sealed class CodexConversationBridgeTests : IDisposable
 
     private sealed class StubCatalogStore(string workspaceRoot) : IWorkspaceCatalogStore
     {
+        private int _reads;
+        internal int ReadCount => Volatile.Read(ref _reads);
+
         public Task<WorkspaceCatalogEntry> RegisterAsync(
             string root,
             CancellationToken cancellationToken) =>
             throw new NotSupportedException();
 
-        public Task<WorkspaceCatalogReadResult> ReadAsync(CancellationToken cancellationToken) =>
-            Task.FromResult(new WorkspaceCatalogReadResult(
+        public Task<WorkspaceCatalogReadResult> ReadAsync(CancellationToken cancellationToken)
+        {
+            Interlocked.Increment(ref _reads);
+            return Task.FromResult(new WorkspaceCatalogReadResult(
                 [new WorkspaceCatalogEntry("workspace", workspaceRoot, DateTimeOffset.UtcNow)],
                 []));
+        }
     }
 
     private sealed class StubTaskLocator(CodexTaskBinding binding) : ICodexTaskLocator
@@ -757,7 +930,7 @@ public sealed class CodexConversationBridgeTests : IDisposable
         }
     }
 
-    private sealed class BlockingTurnRunner : ICodexTurnRunner
+    private sealed class BlockingTurnRunner(bool accepted) : ICodexTurnRunner
     {
         public string? GetOwnedTurnId(string workspaceRoot, string sessionId) => null;
         public Task SteerAsync(string root, string session, string turn, string id, string text, CancellationToken token) =>
@@ -773,7 +946,7 @@ public sealed class CodexConversationBridgeTests : IDisposable
             Func<string, CancellationToken, Task> turnStarted,
             CancellationToken cancellationToken)
         {
-            await turnStarted("bridge-turn", cancellationToken);
+            if (accepted) await turnStarted("bridge-turn", cancellationToken);
             Started.TrySetResult();
             await Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken);
             return "bridge-turn";

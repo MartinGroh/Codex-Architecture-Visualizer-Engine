@@ -144,6 +144,7 @@ const flushPromises = async () => {
 afterEach(() => {
   vi.useRealTimers()
   vi.unstubAllGlobals()
+  vi.restoreAllMocks()
   FakeEventSource.instances = []
   mcp.create.mockReset()
 })
@@ -196,7 +197,7 @@ describe('embedded CAVE startup', () => {
     expect(updates).toHaveBeenCalledExactlyOnceWith(initial.update)
     expect(app.callServerTool).toHaveBeenCalledExactlyOnceWith({
       name: 'cave_poll_architecture', arguments: { subscriptionId: initial.subscriptionId, afterVersion: 1 },
-    })
+    }, { signal: expect.any(AbortSignal) })
     expect(vi.getTimerCount()).toBe(0)
     stop()
     stop()
@@ -337,6 +338,12 @@ describe('Agent Flow Light transport', () => {
     expect(fetchMock).toHaveBeenCalledWith('/api/agent-flow?workspace=workspace%20one', {
       headers: { Accept: 'application/json' }, cache: 'no-store', signal: controller.signal,
     })
+    fetchMock.mockResolvedValue(Response.json({ schemaVersion: 1, workspaceId: 'workspace one', agents: [],
+      mainGoal: { status: 'Private', goal: null }, activeAncestryLimited: true }))
+    await expect(readAgentFlowLight('workspace one', controller.signal, true)).resolves.toMatchObject({ activeAncestryLimited: true })
+    expect(fetchMock).toHaveBeenLastCalledWith('/api/agent-flow?workspace=workspace%20one&preserveActiveAncestry=true', {
+      headers: { Accept: 'application/json' }, cache: 'no-store', signal: controller.signal,
+    })
 
     fetchMock.mockResolvedValue({
       ok: true,
@@ -397,7 +404,7 @@ describe('connectArchitectureFeed browser recovery', () => {
       (state) => states.push(state),
       'workspace-test',
     )
-    await flushPromises()
+    await vi.advanceTimersByTimeAsync(0)
     FakeEventSource.instances[0].emitOpen()
     FakeEventSource.instances[0].emitError()
 
@@ -410,6 +417,30 @@ describe('connectArchitectureFeed browser recovery', () => {
     expect(updates.map((update) => update.version)).toEqual([3, 4])
     FakeEventSource.instances[1].emitOpen()
     expect(states.at(-1)).toEqual({ status: 'Connected', attempt: 0, retryInMs: null })
+    disconnect()
+  })
+
+  it('wakes a scheduled exact snapshot after online without restarting a healthy stream', async () => {
+    vi.useFakeTimers()
+    const fetchMock = vi.fn<typeof fetch>()
+      .mockRejectedValueOnce(new TypeError('offline'))
+      .mockResolvedValueOnce(responseFor(snapshot(4)))
+    vi.stubGlobal('fetch', fetchMock)
+    vi.stubGlobal('EventSource', FakeEventSource as unknown as typeof EventSource)
+    const onUpdate = vi.fn()
+    const onConnection = vi.fn()
+    const disconnect = await connectArchitectureFeed(onUpdate, vi.fn(), onConnection, 'workspace-test')
+    await flushPromises()
+    expect(onConnection).toHaveBeenLastCalledWith({ status: 'Reconnecting', attempt: 1, retryInMs: 500 })
+    window.dispatchEvent(new Event('online'))
+    window.dispatchEvent(new Event('online'))
+    await vi.advanceTimersByTimeAsync(0)
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+    expect(onUpdate).toHaveBeenCalledWith(snapshot(4))
+    FakeEventSource.instances[0].emitOpen()
+    window.dispatchEvent(new Event('online'))
+    await vi.advanceTimersByTimeAsync(500)
+    expect(fetchMock).toHaveBeenCalledTimes(2)
     disconnect()
   })
 
@@ -430,6 +461,70 @@ describe('connectArchitectureFeed browser recovery', () => {
     await vi.advanceTimersByTimeAsync(5_000)
 
     expect(fetchMock).toHaveBeenCalledOnce()
+  })
+
+  it('releases a hidden browser tab’s stream and resumes once through a fresh snapshot', async () => {
+    vi.useFakeTimers()
+    const hidden = vi.spyOn(document, 'hidden', 'get').mockReturnValue(false)
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValueOnce(responseFor(snapshot(3)))
+      .mockResolvedValueOnce(responseFor(snapshot(7)))
+    vi.stubGlobal('fetch', fetchMock)
+    vi.stubGlobal('EventSource', FakeEventSource as unknown as typeof EventSource)
+    const onUpdate = vi.fn()
+    const onError = vi.fn()
+    const disconnect = await connectArchitectureFeed(onUpdate, onError, vi.fn(), 'workspace-test')
+    await vi.advanceTimersByTimeAsync(0)
+    const initial = FakeEventSource.instances[0]
+    initial.emitOpen()
+    expect(onUpdate).toHaveBeenCalledWith(snapshot(3))
+
+    hidden.mockReturnValue(true)
+    document.dispatchEvent(new Event('visibilitychange'))
+    initial.emitError()
+    window.dispatchEvent(new Event('online'))
+    await vi.advanceTimersByTimeAsync(20_000)
+    expect(initial.close).toHaveBeenCalledOnce()
+    expect(fetchMock).toHaveBeenCalledOnce()
+    expect(onError).not.toHaveBeenCalled()
+
+    hidden.mockReturnValue(false)
+    document.dispatchEvent(new Event('visibilitychange'))
+    document.dispatchEvent(new Event('visibilitychange'))
+    await vi.advanceTimersByTimeAsync(0)
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+    expect(fetchMock).toHaveBeenLastCalledWith('/api/snapshot?workspace=workspace-test', expect.objectContaining({ cache: 'no-store' }))
+    expect(onUpdate).toHaveBeenLastCalledWith(snapshot(7))
+    expect(FakeEventSource.instances).toHaveLength(2)
+    disconnect()
+  })
+
+  it('defers a hidden cold tab and ignores a seed read that finishes after parking', async () => {
+    vi.useFakeTimers()
+    const hidden = vi.spyOn(document, 'hidden', 'get').mockReturnValue(true)
+    let finishOld!: (response: Response) => void
+    const old = new Promise<Response>((resolve) => { finishOld = resolve })
+    const fetchMock = vi.fn<typeof fetch>().mockReturnValueOnce(old).mockResolvedValueOnce(responseFor(snapshot(9)))
+    vi.stubGlobal('fetch', fetchMock)
+    vi.stubGlobal('EventSource', FakeEventSource as unknown as typeof EventSource)
+    const onUpdate = vi.fn()
+    const disconnect = await connectArchitectureFeed(onUpdate, vi.fn(), vi.fn(), 'workspace-test')
+    await vi.advanceTimersByTimeAsync(10_000)
+    expect(fetchMock).not.toHaveBeenCalled()
+
+    hidden.mockReturnValue(false)
+    document.dispatchEvent(new Event('visibilitychange'))
+    hidden.mockReturnValue(true)
+    document.dispatchEvent(new Event('visibilitychange'))
+    expect(fetchMock.mock.calls[0][1]?.signal?.aborted).toBe(true)
+    hidden.mockReturnValue(false)
+    document.dispatchEvent(new Event('visibilitychange'))
+    await vi.advanceTimersByTimeAsync(0)
+    FakeEventSource.instances[0].emitOpen()
+    finishOld(responseFor(snapshot(2)))
+    await vi.advanceTimersByTimeAsync(10_000)
+    expect(onUpdate.mock.calls).toEqual([[snapshot(9)]])
+    expect(FakeEventSource.instances).toHaveLength(1)
+    disconnect()
   })
 })
 

@@ -53,7 +53,8 @@ async function renderInFrame(id: string, source: string, palette: DiagramPalette
 }
 
 async function createFrame(): Promise<HTMLIFrameElement> {
-  const { default: base64 } = await import('virtual:cave-mermaid-gzip')
+  const { default: developmentRenderer, rendererElementId } = await import('virtual:cave-mermaid-gzip')
+  const base64 = developmentRenderer ?? await readDocumentRenderer(rendererElementId)
   const compressed = Uint8Array.from(atob(base64), (byte) => byte.charCodeAt(0))
   const decoded = new Blob([compressed]).stream().pipeThrough(new DecompressionStream('gzip'))
   const mermaidBundle = await new Response(decoded).text()
@@ -101,4 +102,14 @@ async function createFrame(): Promise<HTMLIFrameElement> {
     }, { once: true })
     document.body.append(frame)
   })
+}
+
+async function readDocumentRenderer(elementId: string): Promise<string> {
+  // The parser may already have created the inert element but still be appending its content.
+  if (document.readyState === 'loading') {
+    await new Promise<void>((resolve) => document.addEventListener('DOMContentLoaded', () => resolve(), { once: true }))
+  }
+  const renderer = document.getElementById(elementId)?.textContent
+  if (!renderer) throw new Error('The diagram renderer is missing from this document.')
+  return renderer
 }

@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { readAgentFlowLight, readCaveInfo } from './api'
 import { AgentFlowLightPage } from './AgentFlowLightPage'
@@ -86,6 +86,7 @@ beforeEach(() => {
 afterEach(() => {
   cleanup()
   vi.restoreAllMocks()
+  vi.useRealTimers()
   vi.clearAllMocks()
   vi.unstubAllGlobals()
 })
@@ -103,6 +104,8 @@ describe('AgentFlowLightPage', () => {
     render(<AgentFlowLightPage />)
     expect(await screen.findByRole('link', { name: 'View flow as list' })).toBeTruthy()
     expect(screen.getByRole('link', { name: 'View flow as list' }).getAttribute('href')).toContain('workspace=first&agent=')
+    expect(screen.getByRole('link', { name: 'Full agent flow' }).getAttribute('href')).toBe('/activity?workspace=first')
+    expect(readAgentFlowLight).not.toHaveBeenCalledWith('second', expect.anything(), false)
     fireEvent.click(screen.getByRole('button', { name: 'Dismiss Main agent' }))
     expect(screen.queryByRole('link', { name: 'View flow as list' })).toBeNull()
     fireEvent.change(screen.getByRole('combobox', { name: 'Project' }), { target: { value: 'all' } })
@@ -118,9 +121,41 @@ describe('AgentFlowLightPage', () => {
     expect(screen.getAllByText('Improve the viewer')).toHaveLength(2)
     expect(screen.getAllByText('Declared focus')).toHaveLength(2)
     expect(screen.getByRole('link', { name: 'Full agent flow' }).getAttribute('href')).toBe('/activity')
-    expect(readAgentFlowLight).toHaveBeenCalledWith('first', expect.any(AbortSignal))
-    expect(readAgentFlowLight).toHaveBeenCalledWith('second', expect.any(AbortSignal))
+    expect(readAgentFlowLight).toHaveBeenCalledWith('first', expect.any(AbortSignal), false)
+    expect(readAgentFlowLight).toHaveBeenCalledWith('second', expect.any(AbortSignal), false)
     expect(window.location.search).toBe('?workspace=all')
+  })
+
+  it('uses one visible clock and catches up on completion expiry after a hidden period', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date('2026-09-28T08:09:55Z'))
+    const hidden = vi.spyOn(document, 'hidden', 'get').mockReturnValue(false)
+    const setInterval = vi.spyOn(window, 'setInterval')
+    const clearInterval = vi.spyOn(window, 'clearInterval')
+    vi.mocked(readAgentFlowLight).mockImplementation(async (workspaceId) => {
+      const result = feed(workspaceId)
+      result.agents[0].state = 'Completed'
+      return result
+    })
+
+    render(<AgentFlowLightPage />)
+    await act(async () => {})
+    expect(screen.getAllByRole('link', { name: 'View flow as list' })).toHaveLength(2)
+    const clockIndex = setInterval.mock.calls.findIndex(([, interval]) => interval === 1_000)
+    expect(setInterval.mock.calls.filter(([, interval]) => interval === 1_000)).toHaveLength(1)
+    const clock = setInterval.mock.results[clockIndex].value
+    hidden.mockReturnValue(true)
+    await act(async () => { document.dispatchEvent(new Event('visibilitychange')) })
+    expect(clearInterval).toHaveBeenCalledWith(clock)
+    await act(async () => { await vi.advanceTimersByTimeAsync(11_000) })
+    expect(screen.getAllByRole('link', { name: 'View flow as list' })).toHaveLength(2)
+    expect(readAgentFlowLight).toHaveBeenCalledTimes(2)
+
+    hidden.mockReturnValue(false)
+    await act(async () => { document.dispatchEvent(new Event('visibilitychange')) })
+    expect(screen.queryByRole('link', { name: 'View flow as list' })).toBeNull()
+    expect(readAgentFlowLight).toHaveBeenCalledTimes(4)
+    expect(setInterval.mock.calls.filter(([, interval]) => interval === 1_000)).toHaveLength(2)
   })
 
   it('clears a shared goal when the selected project changes or the feed fails', async () => {
@@ -146,13 +181,14 @@ describe('AgentFlowLightPage', () => {
 
     expect(screen.getByText('This project is unavailable on this CAVE viewer. Choose another project.')).toBeTruthy()
     expect((screen.getByRole('combobox', { name: 'Project' }) as HTMLSelectElement).value).toBe('missing')
+    expect(screen.getByRole('link', { name: 'Full agent flow' }).getAttribute('href')).toBe('/activity?workspace=missing')
     expect(window.location.search).toBe('?workspace=missing')
     expect(readAgentFlowLight).not.toHaveBeenCalled()
 
     fireEvent.change(screen.getByRole('combobox', { name: 'Project' }), { target: { value: 'first' } })
     expect(await screen.findByText('Keep the architecture clear')).toBeTruthy()
     expect(window.location.search).toBe('?workspace=first')
-    expect(readAgentFlowLight).toHaveBeenCalledWith('first', expect.any(AbortSignal))
+    expect(readAgentFlowLight).toHaveBeenCalledWith('first', expect.any(AbortSignal), false)
   })
 
   it('does not switch to a different project when the chosen project leaves the catalog', async () => {
@@ -170,6 +206,6 @@ describe('AgentFlowLightPage', () => {
     expect(screen.getByText('This project is unavailable on this CAVE viewer. Choose another project.')).toBeTruthy()
     expect(screen.queryByText('Keep the architecture clear')).toBeNull()
     expect(window.location.search).toBe('?workspace=first')
-    expect(readAgentFlowLight).not.toHaveBeenCalledWith('second', expect.anything())
+    expect(readAgentFlowLight).not.toHaveBeenCalledWith('second', expect.anything(), false)
   })
 })

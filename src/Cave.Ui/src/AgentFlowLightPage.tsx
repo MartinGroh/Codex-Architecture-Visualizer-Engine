@@ -3,15 +3,14 @@ import { Check, RefreshCw, Route, Smartphone, WifiOff } from 'lucide-react'
 import { AgentAvatar } from './AgentAvatar'
 import { AgentModelLabel } from './AgentModel'
 import { AgentStatisticsPanel } from './AgentStatisticsPanel'
-import { readAgentFlowLight } from './api'
 import { LongText } from './LongText'
 import { MachinePageFrame } from './MachinePageFrame'
-import type { AgentFlowLightAgent, AgentFlowLightMainGoal, AgentFlowLightSnapshot, WorkspaceOverview } from './types'
+import type { AgentFlowLightAgent, AgentFlowLightMainGoal, WorkspaceOverview } from './types'
+import { useAgentFlowLight } from './useAgentFlowLight'
+import { useVisibleClock } from './useVisibleClock'
 import { useWorkspaceOverview } from './useWorkspaceOverview'
 import './AgentFlowLightPage.css'
 
-const refreshIntervalMs = 5_000
-const requestTimeoutMs = 20_000
 const completedRetentionMs = 10 * 60_000
 const allProjects = 'all'
 
@@ -24,6 +23,9 @@ export function AgentFlowLightPage() {
   const available = workspaces.filter((workspace) => workspace.isAvailable)
   const selected = selection === allProjects ? available
     : available.filter((workspace) => workspace.workspaceId === selection)
+  const [nowMs, setNowMs] = useState(Date.now)
+  useVisibleClock(setNowMs, selected.length > 0 ? 1_000 : null)
+  const fullFlowHref = selection === allProjects ? '/activity' : '/activity?' + new URLSearchParams({ workspace: selection })
 
   useEffect(() => {
     const url = new URL(window.location.href)
@@ -44,7 +46,7 @@ export function AgentFlowLightPage() {
               {available.map((workspace) => <option key={workspace.workspaceId} value={workspace.workspaceId}>{workspace.name}</option>)}
             </select>
           </div>}
-          <a className="agent-flow-light-full-link" href="/activity"><Route size={17} /> Full agent flow</a>
+          <a className="agent-flow-light-full-link" href={fullFlowHref}><Route size={17} /> Full agent flow</a>
         </div>
       </header>
       {error !== null && <div className="dashboard-alert" role="alert"><WifiOff size={17} /><span><strong>Project list is reconnecting.</strong>{error}</span></div>}
@@ -54,54 +56,19 @@ export function AgentFlowLightPage() {
           : selected.length === 0 ? <div className="agent-flow-light-state" role="status">This project is unavailable on this CAVE viewer. Choose another project.</div>
             : <div className="agent-flow-light-projects">
               {selected.map((workspace) => <WorkspaceFlow key={workspace.workspaceId} workspace={workspace}
-                dismissed={dismissed} onDismiss={(keys) => setDismissed((current) => [...current, ...keys])} />)}
+                nowMs={nowMs} dismissed={dismissed} onDismiss={(keys) => setDismissed((current) => [...current, ...keys])} />)}
             </div>}
     </section>
   </MachinePageFrame>
 }
 
-function WorkspaceFlow({ workspace, dismissed, onDismiss }: { workspace: WorkspaceOverview; dismissed: string[]; onDismiss: (keys: string[]) => void }) {
-  const [snapshot, setSnapshot] = useState<AgentFlowLightSnapshot | null>(null)
-  const [feedError, setFeedError] = useState<string | null>(null)
+function WorkspaceFlow({ workspace, nowMs, dismissed, onDismiss }: {
+  workspace: WorkspaceOverview; nowMs: number; dismissed: string[]; onDismiss: (keys: string[]) => void
+}) {
   const [refreshKey, setRefreshKey] = useState(0)
-  const [nowMs, setNowMs] = useState(Date.now)
-
-  useEffect(() => {
-    const interval = window.setInterval(() => setNowMs(Date.now()), 1_000)
-    return () => window.clearInterval(interval)
-  }, [])
-  useEffect(() => {
-    let disposed = false
-    let inFlight = false
-    let activeRequest: AbortController | null = null
-    const refresh = async () => {
-      if (disposed || inFlight) return
-      inFlight = true
-      const request = new AbortController()
-      activeRequest = request
-      let timedOut = false
-      const timeout = window.setTimeout(() => { timedOut = true; request.abort() }, requestTimeoutMs)
-      try {
-        const next = await readAgentFlowLight(workspace.workspaceId, request.signal)
-        if (!disposed) { setSnapshot(next); setFeedError(null) }
-      } catch (reason: unknown) {
-        if (!disposed) {
-          // Failed reads must remove this project's previously shared goal.
-          setSnapshot(null)
-          setFeedError(timedOut ? 'The light feed timed out.' : reason instanceof Error ? reason.message : 'The light feed is unavailable.')
-        }
-      } finally {
-        window.clearTimeout(timeout)
-        activeRequest = null
-        inFlight = false
-      }
-    }
-    void refresh()
-    const interval = window.setInterval(() => void refresh(), refreshIntervalMs)
-    return () => { disposed = true; window.clearInterval(interval); activeRequest?.abort() }
-  }, [workspace.workspaceId, refreshKey])
-
-  const current = snapshot?.workspaceId === workspace.workspaceId ? snapshot : null
+  const read = useAgentFlowLight([workspace.workspaceId], { generation: refreshKey })[workspace.workspaceId]
+  const current = read?.generation === refreshKey ? read.snapshot : null
+  const feedError = read?.generation === refreshKey ? read.error : null
   const visible = current?.agents.filter((agent) => {
     if (agent.state === 'Active' || agent.state === 'Planned') return true
     const age = nowMs - Date.parse(agent.updatedAtUtc)
@@ -119,7 +86,7 @@ function WorkspaceFlow({ workspace, dismissed, onDismiss }: { workspace: Workspa
       <div><h2>{workspace.name}</h2><span>{current?.agents.filter((agent) => agent.state === 'Active').length ?? 0} active</span></div>
       <div className="agent-flow-light-project__actions">
         {finished.length > 0 && <button type="button" onClick={() => onDismiss(finished.map((agent) => dismissKey(workspace.workspaceId, agent)))}><Check size={15} /> Clear finished</button>}
-        <button type="button" onClick={() => { setSnapshot(null); setFeedError(null); setRefreshKey((key) => key + 1) }}><RefreshCw size={15} /> Refresh</button>
+        <button type="button" onClick={() => setRefreshKey((key) => key + 1)}><RefreshCw size={15} /> Refresh</button>
       </div>
     </header>
     {feedError !== null && <div className="dashboard-alert" role="alert"><WifiOff size={17} /><span><strong>Agent Flow Light disconnected.</strong>{feedError}</span></div>}

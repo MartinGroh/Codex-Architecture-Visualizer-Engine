@@ -1,4 +1,5 @@
 import { sharedGoal } from './goalPresentation'
+import { agentRootId } from './agentIdentity'
 import type {
   CodexGoalSnapshot,
   AgentActivity,
@@ -31,6 +32,7 @@ export interface MachineActivityLane {
   durationPercent: number
   milestones: MachineActivityMilestone[]
   completionSummary: MachineActivityNarrative | null
+  prompt?: MachineActivityNarrative | null
 }
 
 export interface MachineActivityNarrative {
@@ -52,18 +54,14 @@ export interface MachineActivityProjectTimeline {
 /** Returns the hook-observed main task owning this agent, when every parent is present. */
 export function observedTaskRoot(lanes: MachineActivityLane[], agentId: string): MachineActivityLane | undefined {
   const agents = new Map(lanes.map((lane) => [lane.agent.agentId, lane]))
-  const visited = new Set<string>()
-  let lane = agents.get(agentId)
-  while (lane?.agent.isSubagent && lane.agent.parentAgentId && !visited.has(lane.agent.agentId)) {
-    visited.add(lane.agent.agentId)
-    lane = agents.get(lane.agent.parentAgentId)
-  }
-  return lane?.agent.hasObservedActivity && !lane.agent.isSubagent && lane.agent.publicId ? lane : undefined
+  const rootId = agentRootId(agentId, (id) => agents.get(id)?.agent)
+  const lane = rootId ? agents.get(rootId) : undefined
+  return lane?.agent.hasObservedActivity && lane.agent.publicId ? lane : undefined
 }
 
 /** Both flow presentations use the same terminal milestone projection. */
 export function visibleLaneMilestones(lane: MachineActivityLane, active: boolean): MachineActivityMilestone[] {
-  if (active) return lane.milestones
+  if (active || lane.agent.state !== 'Completed') return lane.milestones
   return [
     ...lane.milestones.filter((milestone) => milestone.kind !== 'Phase'),
     { id: `complete:${lane.agent.agentId}`, label: 'Complete', detail: lane.completionSummary?.text ?? lane.agent.lastObservedActivity ?? lane.agent.summary ?? 'No work detail was observed',
@@ -81,28 +79,28 @@ export function buildMachineActivityTimelines(
   sources: MachineActivitySource[],
   nowMs: number,
 ): MachineActivityProjectTimeline[] {
-  const activeAgents = sources.flatMap(({ workspace, update }) => {
-    const instructionAtMs = update.snapshot.activity.latestInstruction === null
-      ? 0
-      : Date.parse(update.snapshot.activity.latestInstruction.observedAtUtc)
-    const endAtMs = timelineEndMs(workspace, update, nowMs)
-    return update.snapshot.activity.agents
-      .filter((agent) => isVisibleAgent(agent, workspace, nowMs))
-      .map((agent) => ({ agent, instructionAtMs,
-        endAtMs: agent.state === 'Active' && workspace.activeAgentCount > 0 ? endAtMs : Date.parse(agent.updatedAtUtc) }))
-  })
-  const maxDurationMs = Math.max(
-    1,
-    ...activeAgents.map(({ agent, instructionAtMs, endAtMs }) => Math.max(
-      0,
-      endAtMs - Math.max(Date.parse(agent.startedAtUtc), instructionAtMs),
-    )),
-  )
-
-  return sources.map(({ workspace, update }) => {
+  const visible = sources.map(({ workspace, update }) => {
     const { activity, conversation, graph } = update.snapshot
-    const endAtMs = timelineEndMs(workspace, update, nowMs)
     const agents = orderAgentTree(activity.agents.filter((agent) => isVisibleAgent(agent, workspace, nowMs)))
+    const byId = new Map(agents.map((agent) => [agent.agentId, agent]))
+    const roots = agents.filter((agent) => !agent.isSubagent)
+    const rows = agents.map((agent) => {
+      const root = activityRoot(agent, byId)
+      const instruction = instructionFor(root, activity.latestInstruction)
+      const startedAtMs = Math.max(Date.parse(agent.startedAtUtc), instruction ? Date.parse(instruction.observedAtUtc) : 0)
+      const active = agent.state === 'Active' && workspace.activeAgentCount > 0
+      const endAtMs = active ? nowMs : Date.parse(agent.updatedAtUtc)
+      return { agent, instruction, active, startedAtMs, durationMs: Math.max(0, endAtMs - startedAtMs) }
+    })
+    return { workspace, update, activity, conversation, graph, roots, rows }
+  })
+  const maxDurationMs = Math.max(1, ...visible.flatMap(({ rows }) => rows.map(({ durationMs }) => durationMs)))
+
+  return visible.map(({ workspace, update, conversation, graph, roots, rows, activity }) => {
+    const agents = rows.map(({ agent }) => agent)
+    const projectInstruction = roots.length === 1 ? instructionFor(roots[0], activity.latestInstruction) : null
+    const messages = conversation.sharingEnabled ? conversation.messages : []
+    const nodeNames = new Map(graph.nodes.map((node) => [node.id, node.name]))
     const earliestStart = agents.reduce(
       (earliest, agent) => Date.parse(agent.startedAtUtc) < Date.parse(earliest)
         ? agent.startedAtUtc
@@ -112,21 +110,13 @@ export function buildMachineActivityTimelines(
 
     return {
       workspace,
-      goal: sharedGoal(conversation),
+      goal: roots.length === 1 && roots[0].agentId === `session:${conversation.control.sessionId}` ? sharedGoal(conversation) : null,
       sharingEnabled: conversation.sharingEnabled,
-      instructionId: activity.latestInstruction?.id ?? null,
-      instructionAtUtc: activity.latestInstruction?.observedAtUtc ?? earliestStart,
-      prompt: findPrompt(conversation.sharingEnabled ? conversation.messages : [], activity.latestInstruction),
-      lanes: agents.map((agent) => {
-        const agentEndMs = agent.state === 'Active' && workspace.activeAgentCount > 0
-          ? endAtMs : Date.parse(agent.updatedAtUtc)
+      instructionId: projectInstruction?.id ?? null,
+      instructionAtUtc: projectInstruction?.observedAtUtc ?? earliestStart,
+      prompt: findPrompt(messages, projectInstruction),
+      lanes: rows.map(({ agent, instruction, active, startedAtMs, durationMs }) => {
         const agentStartedAtMs = Date.parse(agent.startedAtUtc)
-        const instructionAtMs = activity.latestInstruction === null
-          ? agentStartedAtMs
-          : Date.parse(activity.latestInstruction.observedAtUtc)
-        const startedAtMs = Math.max(agentStartedAtMs, instructionAtMs)
-        const durationMs = Math.max(0, agentEndMs - startedAtMs)
-        const nodeNames = new Map(graph.nodes.map((node) => [node.id, node.name]))
         const architectureSteps = activity.nodes
           .filter((node) => node.agentId === agent.agentId)
           .map((node) => ({
@@ -184,19 +174,30 @@ export function buildMachineActivityTimelines(
 
         return {
           agent,
-          active: agent.state === 'Active' && workspace.activeAgentCount > 0,
+          active,
           durationMs,
           durationPercent: clamp(durationMs / maxDurationMs * 100, 18, 100),
           milestones,
-          completionSummary: findCompletionSummary(
-            conversation.sharingEnabled ? conversation.messages : [],
-            activity.latestInstruction,
-            agent,
-          ),
+          prompt: !agent.isSubagent && roots.length > 1 ? findPrompt(messages, instruction) : null,
+          completionSummary: active ? null : findCompletionSummary(messages, instruction, agent),
         }
       }),
     }
   }).filter((project) => project.lanes.length > 0)
+}
+
+function activityRoot(agent: AgentActivity, byId: Map<string, AgentActivity>): AgentActivity | undefined {
+  const rootId = agentRootId(agent.agentId, (id) => byId.get(id))
+  const root = rootId ? byId.get(rootId) : undefined
+  return root?.hasObservedActivity ? root : undefined
+}
+
+function instructionFor(root: AgentActivity | undefined, workspaceLatest: AgentInstructionMarker | null) {
+  // Older snapshots have only a workspace prompt. It is usable only when it names this exact task.
+  const session = root?.agentId.startsWith('session:') ? root.agentId.slice('session:'.length) : null
+  if (!session) return null
+  const marker = root?.latestInstruction ?? workspaceLatest
+  return marker?.id.startsWith(session + ':') ? marker : null
 }
 
 function isVisibleAgent(agent: AgentActivity, workspace: WorkspaceOverview, nowMs: number): boolean {
@@ -240,7 +241,7 @@ function findCompletionSummary(
     if (Date.parse(message.occurredAtUtc) < instructionAtMs) return false
 
     return agent.isSubagent
-      ? message.isSubagent && message.agentId === agent.agentId
+      ? message.isSubagent && message.agentId === agent.agentId && belongsToInstruction(message, instruction.id)
       : !message.isSubagent && belongsToInstruction(message, instruction.id)
   })
   return toNarrative(finalMessage)
@@ -285,17 +286,6 @@ export function extractUserInstructionText(text: string): string {
   return withoutLeadingAmbientContext.length > 0
     ? withoutLeadingAmbientContext
     : 'User instruction received'
-}
-
-function timelineEndMs(
-  workspace: WorkspaceOverview,
-  update: LiveArchitectureSnapshot,
-  nowMs: number,
-): number {
-  if (workspace.activeAgentCount > 0) return nowMs
-
-  const observedAtMs = Date.parse(update.observedAtUtc)
-  return Number.isNaN(observedAtMs) ? nowMs : Math.min(nowMs, observedAtMs)
 }
 
 function spreadMilestones(

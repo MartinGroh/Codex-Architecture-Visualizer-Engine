@@ -8,7 +8,7 @@ import { useAgentChatOutputs } from './agentChatOutputIndex'
 import { AgentModelLabel } from './AgentModel'
 import { agentModelFamily } from './agentModelPresentation'
 import { agentChatNotice, sharedAgentMessages, type AgentChatSession } from './agentChat'
-import { agentDisplayName, agentFocusLabel, agentRoleLabel } from './agentIdentity'
+import { agentDisplayName, agentFocusLabel, agentRoleLabel, nativeCodexChatHref } from './agentIdentity'
 import { agentHistoryMilestones, type MachineActivityLane } from './machineActivityTimeline'
 import './AgentInspector.css'
 
@@ -185,6 +185,7 @@ function InspectorViews({ lane, workspaceId, chat, taskId, section, setSection, 
   }, [target, setSection])
   const [sharingRequest, setSharingRequest] = useState<'idle' | 'sending' | 'failed'>('idle')
   const notice = agentChatNotice(chat, agent)
+  const codexLink = !taskId && !lane.agent.isSubagent ? nativeCodexChatHref(lane.agent.agentId) : undefined
   const scopeKey = JSON.stringify([chat.sharing, chat.periodId])
   const openMessage = (messageId: string) => {
     setReveal({ messageId, periodId: chat.periodId, sharing: chat.sharing })
@@ -221,6 +222,7 @@ function InspectorViews({ lane, workspaceId, chat, taskId, section, setSection, 
       </div>}
     <div id={tabId + 'Conversation-panel'} aria-labelledby={tabId + 'Conversation'} role="tabpanel"
       className="agent-inspector__conversation" hidden={section !== 'Conversation'}>
+      {codexLink && <a className="agent-inspector__notice" href={codexLink}>Open in Codex</a>}
       <AgentChatFeed view="conversation" lane={lane} agent={agent} chat={chat}
         reveal={reveal?.periodId === chat.periodId && reveal.sharing === chat.sharing ? reveal : null} />
     </div>

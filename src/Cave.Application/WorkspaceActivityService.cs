@@ -23,21 +23,25 @@ public sealed class WorkspaceActivityService(IAgentActivityStore activityStore, 
     /// </summary>
     /// <param name="workspace">The selected machine catalog entry.</param>
     /// <param name="cancellationToken">Signals that the activity read should stop.</param>
+    /// <param name="preserveActiveAncestry">Whether to reserve rows for observed active tasks and their exact paths to a root.</param>
     /// <returns>Privacy-minimized activity with explicit source freshness and provenance.</returns>
     /// <exception cref="InvalidDataException">A retained identity cannot fit the bounded external contract.</exception>
     public async Task<WorkspaceActivitySnapshot> ReadAsync(
         WorkspaceCatalogEntry workspace,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool preserveActiveAncestry = false)
     {
         ArgumentNullException.ThrowIfNull(workspace);
         var activity = await ReadEvidenceAsync(workspace.WorkspaceRoot, cancellationToken)
             .ConfigureAwait(false);
         activity = await telemetry.EnrichAsync(activity, cancellationToken).ConfigureAwait(false);
-        var selectedAgents = activity.Agents
+        var ordered = activity.Agents
             .OrderByDescending(agent => agent.State == AgentWorkState.Active)
             .ThenByDescending(agent => agent.UpdatedAtUtc)
-            .ThenBy(agent => agent.AgentId, StringComparer.Ordinal)
-            .Take(MaximumAgents)
+            .ThenBy(agent => agent.AgentId, StringComparer.Ordinal);
+        var (displayAgents, activeAncestryLimited) = preserveActiveAncestry && activity.Agents.Count > MaximumAgents
+            ? SelectWithActiveAncestry(ordered.ToArray()) : (ordered.Take(MaximumAgents).ToArray(), false);
+        var selectedAgents = displayAgents
             .Select(agent => new WorkspaceActivityAgent(
                 RequireIdentity(agent.AgentId),
                 Bound(agent.AgentType, 64)!,
@@ -69,7 +73,63 @@ public sealed class WorkspaceActivityService(IAgentActivityStore activityStore, 
             activity.SourceStatus,
             Bound(activity.Error, 512),
             activity.Agents.Count,
-            selectedAgents);
+            selectedAgents) { ActiveAncestryLimited = activeAncestryLimited };
+    }
+
+    private static (AgentActivity[] Agents, bool Limited) SelectWithActiveAncestry(AgentActivity[] ordered)
+    {
+        var unique = ordered.GroupBy(agent => agent.AgentId, StringComparer.Ordinal)
+            .Where(group => group.Count() == 1).Select(group => group.Single()).ToArray();
+        var observed = unique.Where(agent => agent.Evidence == AgentActivityEvidenceKind.Observed)
+            .ToDictionary(agent => agent.AgentId, StringComparer.Ordinal);
+        var active = unique.Where(agent => agent.Evidence == AgentActivityEvidenceKind.Observed
+            && agent.State == AgentWorkState.Active).ToArray();
+        var roots = active.Where(agent => !agent.IsSubagent && agent.ParentAgentId is null).ToArray();
+        var paths = active.Where(agent => agent.IsSubagent)
+            .Select(agent => ObservedPathToRoot(agent, observed)).OfType<string[]>().ToArray();
+        var selected = roots.Take(MaximumAgents).Select(root => root.AgentId).ToHashSet(StringComparer.Ordinal);
+
+        // Cover independent working roots first so that one busy branch cannot hide the rest.
+        foreach (var branch in paths.GroupBy(path => path[^1], StringComparer.Ordinal))
+        {
+            if (selected.Contains(branch.Key)) continue;
+            foreach (var path in branch)
+            {
+                if (ReservePath(path)) break;
+            }
+        }
+        foreach (var path in paths)
+            ReservePath(path);
+
+        var omitted = paths.Select(path => path[0]).Concat(roots.Select(root => root.AgentId))
+            .Where(id => !selected.Contains(id)).ToHashSet(StringComparer.Ordinal);
+        foreach (var agent in unique)
+        {
+            if (selected.Count == MaximumAgents) break;
+            if (!omitted.Contains(agent.AgentId)) selected.Add(agent.AgentId);
+        }
+        return (unique.Where(agent => selected.Contains(agent.AgentId)).ToArray(), omitted.Count > 0);
+
+        bool ReservePath(string[] path)
+        {
+            if (path.Count(id => !selected.Contains(id)) > MaximumAgents - selected.Count) return false;
+            selected.UnionWith(path);
+            return true;
+        }
+    }
+
+    private static string[]? ObservedPathToRoot(AgentActivity agent, Dictionary<string, AgentActivity> observed)
+    {
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        var path = new List<string>();
+        while (seen.Add(agent.AgentId))
+        {
+            path.Add(agent.AgentId);
+            if (!agent.IsSubagent) return agent.ParentAgentId is null ? path.ToArray() : null;
+            if (agent.ParentAgentId is not { } parentId || !observed.TryGetValue(parentId, out var parent)) break;
+            agent = parent;
+        }
+        return null;
     }
 
     private static string RequireIdentity(string value) =>
@@ -109,7 +169,10 @@ public sealed record WorkspaceActivitySnapshot(
     AgentActivitySourceStatus SourceStatus,
     string? Error,
     int TotalAgentCount,
-    IReadOnlyList<WorkspaceActivityAgent> Agents);
+    IReadOnlyList<WorkspaceActivityAgent> Agents)
+{
+    internal bool ActiveAncestryLimited { get; init; }
+}
 
 /// <summary>Provides one privacy-minimized agent row for an external display.</summary>
 /// <param name="AgentId">The stable identity, never truncated or rewritten.</param>

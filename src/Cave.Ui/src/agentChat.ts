@@ -1,4 +1,6 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
+import type { ConversationDelivery } from './types'
+import type { ChatPublication } from './chatDirectory'
 
 export type AgentChatSharing = 'Private' | 'Legacy' | 'Shared'
 export type AgentChatAvailability = 'Available' | 'Partial' | 'Unavailable'
@@ -13,6 +15,8 @@ export interface AgentChatMessage {
   id: string
   role: 'User' | 'Assistant'
   kind: 'Prompt' | 'Commentary' | 'Final'
+  isQuestion?: boolean
+  nativeOrder?: number
   occurredAtUtc: string
   text: string
   isTruncated: boolean
@@ -34,6 +38,19 @@ export interface AgentChatResponse {
   agents: AgentChatAgent[]
   periodId: string | null
   sourceMode?: 'Live' | 'Demo'
+  replies?: { canQueue: boolean; canSteer: boolean; canPickUpWhileWorking?: boolean } | null
+  sharedPromptTitle?: string | null
+  compose?: AgentChatComposeState | null
+  latestPublication?: (ChatPublication & { messageId: string }) | null
+}
+
+interface AgentChatComposeState {
+  label: string | null
+  startedAtUtc: string
+  active: boolean
+  deliveries: (Pick<ConversationDelivery, 'messageId' | 'state' | 'error' | 'outcomeUnconfirmed' | 'activePickup' | 'activePickupRequested'> & {
+    ownerWait?: { observedAtUtc: string | null } | null
+  })[]
 }
 
 export interface AgentChatSession {
@@ -42,6 +59,12 @@ export interface AgentChatSession {
   agents: AgentChatAgent[]
   periodId: string | null
   sourceMode?: 'Live' | 'Demo'
+  replies?: AgentChatResponse['replies']
+  sharedPromptTitle?: string | null
+  compose?: AgentChatComposeState | null
+  latestPublication?: AgentChatResponse['latestPublication']
+  missing?: boolean
+  refresh?: () => void
   artifactUrl: (artifactId: string) => string
   enableSharing: () => Promise<void>
 }
@@ -61,15 +84,19 @@ export function agentChatNotice(chat: AgentChatSession, agent?: AgentChatAgent):
   if (chat.sharing === 'Private') return 'Conversation sharing is off.'
   if (chat.status === 'Loading') return 'Loading conversation…'
   if (chat.status === 'Reconnecting') return 'Reconnecting to the conversation feed…'
-  if (chat.sharing === 'Legacy') return agent?.messages.length ? null : 'No captured messages yet.'
+  if (chat.sharing === 'Legacy') return agent?.messages.length ? null
+    : agent?.parentId ? 'No published messages yet.' : 'No captured messages yet.'
   if (chat.status === 'Unavailable' || agent?.status === 'Unavailable') return 'Conversation unavailable for this agent.'
   if (agent?.status === 'Partial' || chat.status === 'Partial' && !agent) return 'Some messages are unavailable for this agent.'
   if (chat.status === 'Idle') return 'Conversation unavailable for this task.'
-  return sharedAgentMessages(chat, agent).length > 0 ? null : 'No shared messages yet.'
+  return sharedAgentMessages(chat, agent).length > 0 ? null
+    : agent?.parentId ? 'No published messages yet.' : 'No shared messages yet.'
 }
 
 export function compareChatMessages(left: AgentChatMessage, right: AgentChatMessage) {
-  return Date.parse(left.occurredAtUtc) - Date.parse(right.occurredAtUtc) || left.id.localeCompare(right.id)
+  return Date.parse(left.occurredAtUtc) - Date.parse(right.occurredAtUtc)
+    || ((left.nativeOrder ?? -1) - (right.nativeOrder ?? -1))
+    || left.id.localeCompare(right.id)
 }
 
 /** Retain rolling pages only within the same confirmed sharing period and agent identity. */
@@ -104,22 +131,38 @@ function readChatResponse(value: unknown): AgentChatResponse {
   return { ...response, periodId: typeof response.periodId === 'string' ? response.periodId : null } as AgentChatResponse
 }
 
+interface AgentChatReadOptions {
+  intervalMs?: number | null
+  mode?: 'read' | 'revalidate' | 'compose'
+  pauseRecurring?: boolean
+}
+
 /** One cancelable refresh loop for the selected task, shared by all visible panes. */
 export function useAgentChat(
   workspaceId: string, taskId: string | null | undefined, sharingEnabled: boolean | null,
-  intervalMs: number | null = pollIntervalMs,
+  { intervalMs = pollIntervalMs, mode = 'read', pauseRecurring = false }: AgentChatReadOptions = {},
 ): AgentChatSession {
   const scope = taskId ? new URLSearchParams({ workspace: workspaceId, task: taskId }).toString() : null
   const allowed = scope !== null && sharingEnabled !== false
   const [version, refresh] = useState(0)
+  const pollingPaused = useRef(pauseRecurring)
+  const applyPause = useRef<((paused: boolean) => void) | null>(null)
   const [state, setState] = useState<{ scope: string; response: AgentChatResponse | null; unavailable?: boolean } | null>(null)
   if (state && (!allowed || state.scope !== scope)) setState(null)
+
+  useEffect(() => {
+    pollingPaused.current = pauseRecurring
+    applyPause.current?.(pauseRecurring)
+  }, [pauseRecurring])
 
   useEffect(() => {
     if (!allowed || scope === null || intervalMs === null) return
     let disposed = false
     let activeRequest: AbortController | null = null
     let timer: number | undefined
+    // The validator is scoped to this live reader. Browser HTTP and persistent storage remain unused.
+    let validator: string | undefined
+    let validatedDelay = intervalMs
 
     const poll = async () => {
       if (disposed || activeRequest || document.hidden) return
@@ -132,9 +175,16 @@ export function useAgentChat(
         request.abort()
       }, requestTimeoutMs)
       try {
-        const result = await fetch('/api/agent-chat?' + scope, { cache: 'no-store', signal: request.signal })
+        const url = '/api/agent-chat?' + scope + (mode === 'read' ? '' : `&${mode}=true`)
+        const result = await fetch(url, { cache: 'no-store', signal: request.signal,
+          headers: validator ? { 'If-None-Match': validator } : undefined })
         if (disposed || request.signal.aborted) return
-        if (result.status === 404) {
+        if (result.status === 304 && validator && result.headers.get('ETag') === validator) {
+          delay = validatedDelay
+          return
+        }
+        validator = undefined
+        if (result.status === 404 || result.status === 400) {
           delay = retryIntervalMs
           setState({ scope, response: null, unavailable: true })
           return
@@ -142,34 +192,56 @@ export function useAgentChat(
         if (!result.ok) throw new Error('Agent chat request failed')
         const response = readChatResponse(await result.json())
         if (disposed || request.signal.aborted) return
+        if (response.compose?.active || response.compose?.deliveries.some(({ state }) => state === 'Queued' || state === 'Running')) {
+          delay = Math.min(delay, pollIntervalMs)
+        }
+        if (mode !== 'read' && response.sharing !== 'Private') {
+          validator = result.headers?.get('ETag') ?? undefined
+          validatedDelay = delay
+        }
         setState((current) => ({
           scope,
           response: mergeChatHistory(current?.scope === scope ? current.response : null, response),
         }))
       } catch {
         if (disposed || (request.signal.aborted && !timedOut)) return
+        validator = undefined
         delay = retryIntervalMs
         setState({ scope, response: null })
       } finally {
         window.clearTimeout(deadline)
         activeRequest = null
-        if (!disposed && !document.hidden) timer = window.setTimeout(() => void poll(), delay)
+        if (!disposed && !document.hidden && !pollingPaused.current) timer = window.setTimeout(() => void poll(), delay)
       }
     }
-    const onVisibilityChange = () => {
+    const wake = () => {
+      if (document.hidden) return
       window.clearTimeout(timer)
-      if (document.hidden) activeRequest?.abort()
-      else void poll()
+      void poll()
     }
+    const onVisibilityChange = () => {
+      if (document.hidden) {
+        window.clearTimeout(timer)
+        activeRequest?.abort()
+      } else wake()
+    }
+    // Let the active read finish. Reveal and online still use the coalesced refresh path.
+    applyPause.current = (paused) => {
+      if (paused) window.clearTimeout(timer)
+      else wake()
+    }
+    window.addEventListener('online', wake)
     document.addEventListener('visibilitychange', onVisibilityChange)
     void poll()
     return () => {
       disposed = true
+      applyPause.current = null
       activeRequest?.abort()
       window.clearTimeout(timer)
+      window.removeEventListener('online', wake)
       document.removeEventListener('visibilitychange', onVisibilityChange)
     }
-  }, [allowed, scope, version, intervalMs])
+  }, [allowed, scope, version, intervalMs, mode])
 
   const snapshot = allowed && state?.scope === scope ? state : null
   const response = snapshot?.response ?? null
@@ -182,6 +254,12 @@ export function useAgentChat(
     agents: response?.agents ?? emptyAgents,
     periodId: response?.periodId ?? null,
     sourceMode: response?.sourceMode,
+    replies: response?.replies,
+    sharedPromptTitle: response?.sharing === 'Shared' || response?.sharing === 'Legacy' ? response.sharedPromptTitle : null,
+    compose: response?.compose,
+    latestPublication: response?.sharing === 'Shared' || response?.sharing === 'Legacy' ? response.latestPublication : null,
+    missing: snapshot?.unavailable === true,
+    refresh: () => refresh((value) => value + 1),
     artifactUrl,
     enableSharing: async () => {
       const response = await fetch('/api/conversation/sharing?' + new URLSearchParams({ workspace: workspaceId }), {

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import hashlib
+import secrets
 import os
 from pathlib import Path
 import re
@@ -47,6 +48,10 @@ MAX_RETAINED_EVENTS = 2048
 MAX_RETAINED_CONVERSATION_MESSAGES = 512
 MAX_CONVERSATION_MESSAGE_CHARACTERS = 100_000
 MAX_BROWSER_MESSAGES_PER_CONTINUATION = 8
+TOOL_CAPTURE_LEASE = timedelta(seconds=35)
+MAX_TOOL_CAPTURE_LEASE_BYTES = 1024
+TOOL_EVENTS = {"PreToolUse", "PostToolUse"}
+HOOK_HEARTBEAT = "HookHeartbeat"
 CAVE_BROWSER_CONTINUATION_PREFIX = "CAVE_BROWSER_MESSAGES_V1\n"
 CAVE_OWNER_HOOK_INSTANCE_ID = "codex-owner-hook"
 IN_APP_BROWSER_CONTEXT = re.compile(
@@ -85,59 +90,112 @@ READ_ACTIVITY = re.compile(
 def main() -> int:
     try:
         payload = json.load(sys.stdin)
-        cwd = Path(str(payload.get("cwd") or os.getcwd())).resolve()
-        candidates = extract_path_candidates(payload.get("tool_input"))
-        roots = discover_roots(cwd, candidates)
-        if not roots:
+        reported_cwd = optional_text(payload.get("cwd"))
+        cwd = Path(reported_cwd) if reported_cwd else None
+        if cwd is None or not cwd.is_absolute() or not cwd.is_dir():
+            write_hook_response(hook_response_for(payload))
             return 0
-        if any(is_cave_ephemeral_session(root, payload) for root in roots):
+        cwd = cwd.resolve()
+        # The hook's working directory is native ownership evidence. Tool arguments
+        # can reference other worktrees and cannot bind a session or its conversation.
+        root = nearest_root(cwd)
+        if root is None:
+            write_hook_response(hook_response_for(payload))
+            return 0
+        if is_cave_ephemeral_session(root, payload):
             # CAVE node memos run in App Server ephemeral forks. Their prompt, activity,
             # and answer belong only to the invoking modal, never to shared workspace state.
             return 0
 
         occurred_at = datetime.now(timezone.utc)
+        kind = str(payload.get("hook_event_name") or "Unknown")
+        tool_event = kind in TOOL_EVENTS
+        if tool_event and not tool_capture_requested(root, occurred_at):
+            append_idle_heartbeat(root, occurred_at, payload)
+            write_hook_response(offer_active_pickup(root, occurred_at, payload) or hook_response_for(payload))
+            return 0
+
         event_id = uuid4().hex
         phase = activity_phase_for(payload)
-        hook_response: dict[str, Any] | None = None
-        for root in roots:
-            try:
-                register_workspace(root, occurred_at, event_id)
-            except Exception as error:  # Registration must not suppress repository-local activity evidence.
-                print(f"CAVE workspace registration failed for '{root}': {error}", file=sys.stderr)
-            relative_paths = paths_for_root(root, cwd, candidates)
-            event = {
-                "schemaVersion": 1,
-                "eventId": event_id,
-                "kind": str(payload.get("hook_event_name") or "Unknown"),
-                "occurredAtUtc": occurred_at.isoformat().replace("+00:00", "Z"),
-                "sessionId": optional_text(payload.get("session_id")),
-                "turnId": optional_text(payload.get("turn_id")),
-                "agentId": optional_text(payload.get("agent_id")),
-                "agentType": optional_text(payload.get("agent_type")),
-                "isSubagent": bool(payload.get("agent_id")),
-                "workspaceRoot": str(root),
-                "toolName": optional_text(payload.get("tool_name")),
-                "isMutation": is_mutation(payload),
-                "phase": phase,
-                "paths": relative_paths,
-                "summary": summary_for(payload, relative_paths, phase),
-            }
-            append_event(root, occurred_at, event_id, event)
-            append_conversation_message_if_enabled(root, occurred_at, event_id, payload)
-            synchronize_answered_owner_hook_deliveries(root, occurred_at, payload)
-            owner_response = claim_browser_messages_for_stop(root, occurred_at, payload)
-            if owner_response is not None:
-                hook_response = owner_response
-            if event["kind"] in PRUNE_EVENT_KINDS:
-                prune_events(root)
+        try_register_workspace(root, occurred_at, event_id, only_if_missing=tool_event)
+        candidates = extract_path_candidates(payload.get("tool_input"))
+        relative_paths = paths_for_root(root, cwd, candidates)
+        event = activity_record(root, occurred_at, event_id, kind, payload)
+        event.update({
+            "toolName": optional_text(payload.get("tool_name")),
+            "isMutation": is_mutation(payload),
+            "phase": phase,
+            "paths": relative_paths,
+            "summary": summary_for(payload, relative_paths, phase),
+        })
+        append_event(root, occurred_at, event_id, event)
+        if tool_event:
+            write_hook_response(offer_active_pickup(root, occurred_at, payload) or hook_response_for(payload))
+            return 0
 
-        response = hook_response or hook_response_for(payload)
-        if response is not None:
-            json.dump(response, sys.stdout, separators=(",", ":"))
+        append_conversation_message_if_enabled(root, occurred_at, event_id, payload)
+        synchronize_answered_owner_hook_deliveries(root, occurred_at, payload)
+        if kind in {"Interrupt", "SessionEnd"}:
+            close_active_pickup(root, occurred_at, payload)
+        owner_response = claim_browser_messages_for_stop(root, occurred_at, payload)
+        if event["kind"] in PRUNE_EVENT_KINDS:
+            prune_events(root)
+
+        write_hook_response(owner_response or hook_response_for(payload))
         return 0
     except Exception as error:  # Hooks must fail open while surfacing diagnostics.
         print(f"CAVE activity hook failed: {error}", file=sys.stderr)
         return 0
+
+
+def activity_record(
+    root: Path, occurred_at: datetime, event_id: str, kind: str, payload: dict[str, Any]
+) -> dict[str, Any]:
+    return {
+        "schemaVersion": 1,
+        "activePickupProtocol": 1,
+        "eventId": event_id,
+        "kind": kind,
+        "occurredAtUtc": occurred_at.isoformat().replace("+00:00", "Z"),
+        "sessionId": optional_text(payload.get("session_id")),
+        "turnId": optional_text(payload.get("turn_id")),
+        "agentId": optional_text(payload.get("agent_id")),
+        "agentType": optional_text(payload.get("agent_type")),
+        "isSubagent": bool(payload.get("agent_id")),
+        "workspaceRoot": str(root),
+        "paths": [],
+    }
+
+
+def tool_capture_requested(root: Path, now: datetime) -> bool:
+    try:
+        with (root / ".cave" / "activity" / "viewer-demand.json").open("rb") as stream:
+            data = stream.read(MAX_TOOL_CAPTURE_LEASE_BYTES + 1)
+        if len(data) > MAX_TOOL_CAPTURE_LEASE_BYTES:
+            return False
+        demand = json.loads(data)
+        if not isinstance(demand, dict) or type(demand.get("schemaVersion")) is not int or demand["schemaVersion"] != 1:
+            return False
+        issued = datetime.fromisoformat(demand["issuedAtUtc"].replace("Z", "+00:00"))
+        expires = datetime.fromisoformat(demand["expiresAtUtc"].replace("Z", "+00:00"))
+        return issued <= now < expires and expires - issued <= TOOL_CAPTURE_LEASE
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        # A missing or malformed lease cannot turn detailed capture on.
+        return False
+
+
+def append_idle_heartbeat(root: Path, now: datetime, payload: dict[str, Any]) -> None:
+    session_id = optional_text(payload.get("session_id"))
+    if session_id is None:
+        return
+    minute = now.replace(second=0, microsecond=0)
+    identity = "\0".join((session_id, optional_text(payload.get("agent_id")) or "", optional_text(payload.get("turn_id")) or "", minute.isoformat()))
+    event_id = hashlib.sha256(identity.encode("utf-8")).hexdigest()[:32]
+    path = activity_event_path(root, minute, event_id)
+    if path.is_file():
+        return
+    if write_json_atomic(path, activity_record(root, now, event_id, HOOK_HEARTBEAT, payload), create_only=True):
+        try_register_workspace(root, now, event_id, only_if_missing=True)
 
 
 def is_cave_ephemeral_session(root: Path, payload: dict[str, Any]) -> bool:
@@ -184,29 +242,13 @@ def extract_path_candidates(value: Any) -> list[str]:
     return sorted(candidate for candidate in candidates if candidate)
 
 
-def discover_roots(cwd: Path, candidates: Iterable[str]) -> list[Path]:
-    roots: set[Path] = set()
-    cwd_root = nearest_root(cwd)
-    if cwd_root is not None:
-        roots.add(cwd_root)
-
-    for candidate in candidates:
-        resolved = resolve_candidate(cwd, candidate)
-        candidate_root = nearest_root(resolved.parent)
-        if candidate_root is not None:
-            roots.add(candidate_root)
-
-    if not roots and cwd.is_dir():
-        for child in cwd.iterdir():
-            if child.is_dir() and has_root_marker(child):
-                roots.add(child.resolve())
-
-    return sorted(roots, key=lambda path: str(path).lower())
+def write_hook_response(response: dict[str, Any] | None) -> None:
+    if response is not None:
+        json.dump(response, sys.stdout, separators=(",", ":"))
 
 
 def nearest_root(start: Path) -> Path | None:
-    current = start if start.is_dir() else start.parent
-    for candidate in (current, *current.parents):
+    for candidate in (start, *start.parents):
         if has_root_marker(candidate):
             return candidate.resolve()
     return None
@@ -338,6 +380,121 @@ def hook_response_for(payload: dict[str, Any]) -> dict[str, bool] | None:
     return {"continue": True} if kind in {"Stop", "SubagentStop"} else None
 
 
+ACTIVE_PICKUP_OWNER = "codex-active-pickup"
+ACTIVE_PICKUP_LIFETIME = timedelta(minutes=2)
+ACTIVE_PICKUP_FILE = re.compile(r"^[0-9]{21}-[0-9a-f]{32}\.json$")
+
+
+def active_pickup_ticket(root: Path, payload: dict[str, Any]) -> tuple[Path, str, str] | None:
+    session_id = optional_text(payload.get("session_id"))
+    turn_id = optional_text(payload.get("turn_id"))
+    if not session_id or not turn_id or payload.get("agent_id"):
+        return None
+    key = hashlib.sha256((session_id + "\0" + turn_id).encode("utf-8")).hexdigest()
+    return root / ".cave" / "conversation" / "control" / "active-pickup" / (key + ".json"), session_id, turn_id
+
+
+def read_pickup_record(path: Path) -> dict[str, Any] | None:
+    try:
+        record = json.loads(path.read_text(encoding="utf-8"))
+        return record if isinstance(record, dict) and record.get("schemaVersion") == 1 else None
+    except (OSError, ValueError):
+        return None
+
+
+def sharing_period_matches(root: Path, expected: Any) -> bool:
+    settings = read_pickup_record(root / ".cave" / "conversation" / "settings.json")
+    if not settings or settings.get("conversationSharingEnabled") is not True or not isinstance(expected, str):
+        return False
+    period = settings.get("agentChatPeriod")
+    return isinstance(period, dict) and period.get("id") == expected and bool(parse_utc_datetime(period.get("startedAtUtc")))
+
+
+def read_exact_pickup(path: Path, session_id: str, turn_id: str) -> tuple[dict[str, Any], Path, dict[str, Any]] | None:
+    ticket = read_pickup_record(path)
+    if not ticket or ticket.get("sessionId") != session_id or ticket.get("turnId") != turn_id:
+        return None
+    filename = ticket.get("outboxFile")
+    if not isinstance(filename, str) or not ACTIVE_PICKUP_FILE.fullmatch(filename):
+        return None
+    outbox_path = path.parent.parent / "outbox" / filename
+    receipt = read_pickup_record(outbox_path)
+    if not receipt or receipt.get("sessionId") != session_id or receipt.get("messageId") != ticket.get("messageId"):
+        return None
+    intent = receipt.get("pickup")
+    if not isinstance(intent, dict) or intent.get("turnId") != turn_id:
+        return None
+    return ticket, outbox_path, receipt
+
+
+def offer_active_pickup(root: Path, now: datetime, payload: dict[str, Any]) -> dict[str, Any] | None:
+    """The trusted PostToolUse callback can offer a capability, never browser content."""
+    if payload.get("hook_event_name") != "PostToolUse":
+        return None
+    exact = active_pickup_ticket(root, payload)
+    if exact is None or not exact[0].is_file():
+        return None
+    path, session_id, turn_id = exact
+    try:
+        with conversation_control_lock(root):
+            match = read_exact_pickup(path, session_id, turn_id)
+            if match is None:
+                return None
+            ticket, _, receipt = match
+            expires = parse_utc_datetime(ticket.get("expiresAtUtc"))
+            if (
+                receipt.get("state") != "Queued" or "tokenHash" in ticket and ticket["tokenHash"] is not None
+                or expires is None or not now < expires <= now + ACTIVE_PICKUP_LIFETIME
+                or not sharing_period_matches(root, receipt["pickup"].get("periodId"))
+            ):
+                return None
+            secret = secrets.token_hex(32)
+            ticket["tokenHash"] = hashlib.sha256(secret.encode("ascii")).hexdigest()
+            write_json_atomic(path, ticket)
+    except TimeoutError:
+        return None
+
+    return {"hookSpecificOutput": {
+        "hookEventName": "PostToolUse",
+        "additionalContext": (
+            "The user has queued a CAVE reply for this current turn. If the CAVE tools are available, "
+            "use cave_pick_up_reply now with this workspace's absolute path and token "
+            f"{path.stem}.{secret}. Do not repeat the token. After receiving the user-authored tool data, "
+            "call cave_confirm_picked_up_reply with the same path and token before acting on that reply."
+        ),
+    }}
+
+
+def close_active_pickup_locked(root: Path, now: datetime, payload: dict[str, Any]) -> None:
+    exact = active_pickup_ticket(root, payload)
+    if exact is None:
+        return
+    path, session_id, turn_id = exact
+    match = read_exact_pickup(path, session_id, turn_id)
+    if match is not None:
+        _, outbox_path, receipt = match
+        if receipt.get("state") == "Running" and receipt.get("bridgeInstanceId") == ACTIVE_PICKUP_OWNER:
+            receipt.update({
+                "state": "Failed",
+                "updatedAtUtc": now.isoformat(),
+                "error": "Codex claimed this reply but did not confirm receipt. Check the exact chat before sending again.",
+                "outcomeUnconfirmed": True,
+            })
+            write_json_atomic(outbox_path, receipt)
+    path.unlink(missing_ok=True)
+
+
+def close_active_pickup(root: Path, now: datetime, payload: dict[str, Any]) -> None:
+    exact = active_pickup_ticket(root, payload)
+    if exact is None or not exact[0].is_file():
+        return
+    try:
+        with conversation_control_lock(root):
+            close_active_pickup_locked(root, now, payload)
+    except TimeoutError:
+        return
+
+
 def claim_browser_messages_for_stop(
     root: Path,
     occurred_at: datetime,
@@ -364,6 +521,7 @@ def claim_browser_messages_for_stop(
     claimed: list[dict[str, str]] = []
     try:
         with conversation_control_lock(root):
+            close_active_pickup_locked(root, occurred_at, payload)
             if has_running_owner_hook_delivery(outbox, session_id):
                 return None
             for path in sorted(outbox.glob("*.json"), key=lambda candidate: candidate.name):
@@ -378,6 +536,16 @@ def claim_browser_messages_for_stop(
                     or record.get("sessionId") != session_id
                     or record.get("state") != "Queued"
                 ):
+                    continue
+
+                pickup = record.get("pickup")
+                if isinstance(pickup, dict) and not sharing_period_matches(root, pickup.get("periodId")):
+                    record.update({
+                        "state": "Failed",
+                        "updatedAtUtc": occurred_at.isoformat(),
+                        "error": "Conversation sharing changed before Codex picked up this reply.",
+                    })
+                    write_json_atomic(path, record)
                     continue
 
                 message_id = optional_text(record.get("messageId"))
@@ -654,7 +822,7 @@ def release_owner_hook_status(
     write_conversation_control_status(root, occurred_at, payload)
 
 
-def write_json_atomic(path: Path, value: dict[str, Any]) -> None:
+def write_json_atomic(path: Path, value: dict[str, Any], *, create_only: bool = False) -> bool:
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.parent / f".{path.name}.{uuid4().hex}.tmp"
     try:
@@ -662,7 +830,18 @@ def write_json_atomic(path: Path, value: dict[str, Any]) -> None:
             json.dumps(value, separators=(",", ":")),
             encoding="utf-8",
         )
-        os.replace(temporary, path)
+        if not create_only:
+            os.replace(temporary, path)
+        else:
+            try:
+                # Publish the complete file once. POSIX rename would replace an existing destination.
+                if os.name == "nt":
+                    os.rename(temporary, path)
+                else:
+                    os.link(temporary, path)
+            except FileExistsError:
+                return False
+        return True
     finally:
         try:
             temporary.unlink()
@@ -693,15 +872,14 @@ def is_mutation(
     return False
 
 
-def append_event(root: Path, occurred_at: datetime, event_id: str, event: dict[str, Any]) -> None:
-    directory = root / ".cave" / "activity" / "inbox"
-    directory.mkdir(parents=True, exist_ok=True)
+def activity_event_path(root: Path, occurred_at: datetime, event_id: str) -> Path:
     timestamp = occurred_at.strftime("%Y%m%d%H%M%S%f")
-    stem = f"{timestamp}-{event_id}"
-    temporary = directory / f".{stem}.tmp"
-    final = directory / f"{stem}.json"
-    temporary.write_text(json.dumps(event, separators=(",", ":")), encoding="utf-8")
-    os.replace(temporary, final)
+    return root / ".cave" / "activity" / "inbox" / f"{timestamp}-{event_id}.json"
+
+
+def append_event(root: Path, occurred_at: datetime, event_id: str, event: dict[str, Any]) -> None:
+    final = activity_event_path(root, occurred_at, event_id)
+    write_json_atomic(final, event)
 
 
 def append_conversation_message_if_enabled(
@@ -848,7 +1026,14 @@ def workspace_id_for(root: Path) -> str:
     return hashlib.sha256(identity_path.encode("utf-8")).hexdigest()[:24]
 
 
-def register_workspace(root: Path, occurred_at: datetime, event_id: str) -> None:
+def try_register_workspace(root: Path, occurred_at: datetime, event_id: str, *, only_if_missing: bool) -> None:
+    try:
+        register_workspace(root, occurred_at, event_id, only_if_missing=only_if_missing)
+    except Exception as error:  # Registration must not suppress repository-local activity evidence.
+        print(f"CAVE workspace registration failed for '{root}': {error}", file=sys.stderr)
+
+
+def register_workspace(root: Path, occurred_at: datetime, event_id: str, *, only_if_missing: bool = False) -> None:
     """Atomically refresh one machine-local workspace registration."""
     local_application_data = os.environ.get("LOCALAPPDATA")
     if not local_application_data:
@@ -857,15 +1042,20 @@ def register_workspace(root: Path, occurred_at: datetime, event_id: str) -> None
     canonical_root = root.resolve()
     workspace_id = workspace_id_for(canonical_root)
     directory = Path(local_application_data) / "CAVE" / "workspaces"
-    directory.mkdir(parents=True, exist_ok=True)
-    temporary = directory / f".{workspace_id}.{event_id}.tmp"
     final = directory / f"{workspace_id}.json"
+    if only_if_missing and final.is_file():
+        return
     record = {
         "schemaVersion": 1,
         "workspaceId": workspace_id,
         "workspaceRoot": str(canonical_root),
         "lastSeenAtUtc": occurred_at.isoformat().replace("+00:00", "Z"),
     }
+    if only_if_missing:
+        write_json_atomic(final, record, create_only=True)
+        return
+    directory.mkdir(parents=True, exist_ok=True)
+    temporary = directory / f".{workspace_id}.{event_id}.{uuid4().hex}.tmp"
     temporary.write_text(json.dumps(record, indent=2), encoding="utf-8")
     os.replace(temporary, final)
 

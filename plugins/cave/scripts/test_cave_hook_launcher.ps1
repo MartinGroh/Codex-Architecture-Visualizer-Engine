@@ -37,6 +37,10 @@ $workspaceRoot = Join-Path $temporaryRoot 'workspace'
 New-Item -ItemType Directory -Path (Split-Path -Parent $fallbackRunner) -Force | Out-Null
 New-Item -ItemType Directory -Path (Join-Path $workspaceRoot '.git') -Force | Out-Null
 Copy-Item -LiteralPath $activityHook -Destination $fallbackRunner
+$activityRoot = New-Item -ItemType Directory -Path (Join-Path $workspaceRoot '.cave\activity') -Force
+$issued = [DateTimeOffset]::UtcNow
+@{ schemaVersion = 1; issuedAtUtc = $issued.ToString('o'); expiresAtUtc = $issued.AddSeconds(35).ToString('o') } |
+    ConvertTo-Json -Compress | Set-Content -LiteralPath (Join-Path $activityRoot.FullName 'viewer-demand.json') -Encoding utf8NoBOM
 
 $previousEnvironment = @{
     USERPROFILE = [Environment]::GetEnvironmentVariable('USERPROFILE', 'Process')

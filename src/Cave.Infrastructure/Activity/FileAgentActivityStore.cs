@@ -3,6 +3,7 @@ using System.Text.Json;
 using System.Text.Json.Serialization;
 using Cave.Application;
 using Cave.Domain;
+using Cave.Infrastructure.Conversation;
 
 namespace Cave.Infrastructure.Activity;
 
@@ -16,15 +17,15 @@ public sealed class FileAgentActivityStore(TimeProvider timeProvider) : IAgentAc
     /// Gets the workspace-relative directory watched by the live graph monitor.
     /// </summary>
     public const string ActivityDirectory = ".cave/activity/inbox";
+    private const string HookHeartbeat = "HookHeartbeat";
 
     private static readonly JsonSerializerOptions JsonOptions = CreateJsonOptions();
     private const int MaxProjectedEvents = 2048;
     private const int MaxRecentHistoryEvents = 512;
     private const int MaxCachedWorkspaces = 64;
+    private static readonly TimeSpan QuietTelemetryRecheckInterval = TimeSpan.FromMinutes(1);
     private static readonly TimeSpan ActiveWindow = TimeSpan.FromMinutes(5);
     private static readonly TimeSpan RecentEditWindow = TimeSpan.FromMinutes(5);
-    private static readonly TimeSpan JournalReconciliationInterval = TimeSpan.FromSeconds(15);
-    private static readonly TimeSpan QuietTelemetryRecheckInterval = TimeSpan.FromMinutes(1);
     private readonly object _cacheGate = new();
     private readonly Dictionary<string, JournalCache> _journalCaches = new(
         OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
@@ -48,6 +49,7 @@ public sealed class FileAgentActivityStore(TimeProvider timeProvider) : IAgentAc
     /// <inheritdoc />
     public async Task<IReadOnlyList<AgentActivity>> ReadForTelemetryAsync(string workspaceRoot, CancellationToken cancellationToken)
     {
+        ArgumentException.ThrowIfNullOrWhiteSpace(workspaceRoot);
         cancellationToken.ThrowIfCancellationRequested();
         var directory = GetActivityDirectory(workspaceRoot);
         if (!Directory.Exists(directory)) return [];
@@ -57,20 +59,17 @@ public sealed class FileAgentActivityStore(TimeProvider timeProvider) : IAgentAc
         try
         {
             var started = timeProvider.GetTimestamp();
-            var version = GetJournalVersion(workspaceRoot, directory);
-            if (cache.QuietTelemetry is { } previous && previous.Version == version
-                && timeProvider.GetUtcNow() >= previous.ProjectedAtUtc
-                && timeProvider.GetElapsedTime(previous.ScannedAt, started) < QuietTelemetryRecheckInterval)
-            {
-                return previous.Agents;
-            }
-
-            var read = await RefreshEventsAsync(workspaceRoot, directory, cache, cancellationToken).ConfigureAwait(false);
+            var version = new JournalVersion(Directory.GetLastWriteTimeUtc(directory),
+                Directory.GetLastWriteTimeUtc(Path.Combine(workspaceRoot, EphemeralConversationSession.MarkerDirectory)));
             var now = timeProvider.GetUtcNow();
-            var bindings = BuildLegacyMainDeclarationBindings(read.Events, now);
-            var agents = ProjectAgents(OrderEvents(read.Events), bindings, now);
-            // Only use the clock-independent projection after the liveness and legacy
-            // declaration-binding window has passed for every retained event.
+            if (cache.QuietTelemetry is { } previous && previous.Version == version && now >= previous.ProjectedAtUtc
+                && timeProvider.GetElapsedTime(previous.ScannedAt, started) < QuietTelemetryRecheckInterval)
+                return previous.Agents;
+
+            var read = await RefreshJournalAsync(workspaceRoot, directory, cache, cancellationToken).ConfigureAwait(false);
+            now = timeProvider.GetUtcNow();
+            var agents = ProjectAgents(OrderEvents(read.Events), now);
+            // Current-clock liveness can only change a retained projection before all events age out.
             cache.QuietTelemetry = read.Errors.Count == 0 && read.Events.All(item => now - item.OccurredAtUtc > ActiveWindow)
                 ? new TelemetryScan(started, version, now, agents)
                 : null;
@@ -159,7 +158,8 @@ public sealed class FileAgentActivityStore(TimeProvider timeProvider) : IAgentAc
 
                 var occurredAtUtc = activityEvent.OccurredAtUtc.ToUniversalTime();
                 if (occurredAtUtc < windowStartUtc.ToUniversalTime()
-                    || occurredAtUtc > windowEndUtc.ToUniversalTime())
+                    || occurredAtUtc > windowEndUtc.ToUniversalTime()
+                    || activityEvent.Kind.Equals(HookHeartbeat, StringComparison.OrdinalIgnoreCase))
                 {
                     continue;
                 }
@@ -174,6 +174,11 @@ public sealed class FileAgentActivityStore(TimeProvider timeProvider) : IAgentAc
                 var sessionId = SafeOptionalIdentity(activityEvent.SessionId, 128);
                 var turnId = SafeOptionalIdentity(activityEvent.TurnId, 128);
                 var rawAgentId = SafeOptionalIdentity(activityEvent.AgentId, 128);
+                // Historical guessed bindings discarded the caller's identity.
+                if (IsDeclaration(activityEvent) && rawAgentId is null)
+                {
+                    continue;
+                }
                 var isSubagent = activityEvent.IsSubagent ?? false;
                 var agentId = rawAgentId
                     ?? (sessionId is null ? null : $"session:{sessionId}");
@@ -240,67 +245,22 @@ public sealed class FileAgentActivityStore(TimeProvider timeProvider) : IAgentAc
     public Task<CodexTaskBinding?> ResolveExactAsync(string workspaceRoot, string sessionId, CancellationToken cancellationToken) =>
         ResolveTaskAsync(workspaceRoot, sessionId, cancellationToken);
 
-    /// <inheritdoc />
-    public async Task<CodexTaskBinding?> ResolveForReconciliationAsync(
-        string workspaceRoot, CancellationToken cancellationToken)
-    {
-        cancellationToken.ThrowIfCancellationRequested();
-        var directory = GetActivityDirectory(workspaceRoot);
-        if (!Directory.Exists(directory)) return null;
-
-        var cache = GetJournalCache(directory);
-        await cache.Gate.WaitAsync(cancellationToken).ConfigureAwait(false);
-        try
-        {
-            // Hooks and scope declarations publish new records by rename. An inbox or marker
-            // change reopens only this workspace. Periodic reconciliation also catches in-place
-            // repairs and filesystems with coarse directory timestamps.
-            var started = timeProvider.GetTimestamp();
-            var version = GetJournalVersion(workspaceRoot, directory);
-            if (cache.Reconciliation is { } previous
-                && previous.Version == version
-                && timeProvider.GetElapsedTime(previous.ScannedAt, started) < JournalReconciliationInterval
-                && !Cave.Infrastructure.Conversation.EphemeralConversationSession.IsMarked(
-                    workspaceRoot, previous.Binding?.SessionId))
-            {
-                return previous.Binding;
-            }
-
-            var read = await RefreshEventsAsync(workspaceRoot, directory, cache, cancellationToken).ConfigureAwait(false);
-            var binding = ProjectTaskBinding(read.Events, exactSessionId: null);
-            cache.Reconciliation = new ReconciliationScan(started, version, binding);
-            return binding;
-        }
-        finally
-        {
-            cache.Gate.Release();
-        }
-    }
-
     private async Task<CodexTaskBinding?> ResolveTaskAsync(
         string workspaceRoot, string? exactSessionId, CancellationToken cancellationToken)
     {
         var read = await ReadEventsAsync(workspaceRoot, cancellationToken).ConfigureAwait(false);
-        return ProjectTaskBinding(read.Events, exactSessionId);
-    }
-
-    private static CodexTaskBinding? ProjectTaskBinding(IReadOnlyList<ActivityEvent> events, string? exactSessionId)
-    {
-        var mainEvents = events
-            .Where(item => item.IsSubagent is not true && !string.IsNullOrWhiteSpace(item.SessionId)
-                && (exactSessionId is null || StringComparer.Ordinal.Equals(item.SessionId.Trim(), exactSessionId)))
-            .OrderBy(item => item.OccurredAtUtc)
-            .ThenBy(item => IsTerminal(item.Kind) ? 1 : 0)
-            .ThenBy(item => item.EventId, StringComparer.Ordinal)
-            .ToArray();
-        var latest = mainEvents.LastOrDefault();
+        var mainEvents = read.Events
+            .Where(item => !IsDeclaration(item) && item.IsSubagent is not true && !string.IsNullOrWhiteSpace(item.SessionId)
+                && (exactSessionId is null || StringComparer.Ordinal.Equals(item.SessionId.Trim(), exactSessionId)));
+        var ordered = OrderEvents(mainEvents).ToArray();
+        var latest = ordered.LastOrDefault();
         if (latest is null)
         {
             return null;
         }
 
         var sessionId = latest.SessionId!.Trim();
-        var sessionEvents = mainEvents
+        var sessionEvents = ordered
             .Where(item => string.Equals(item.SessionId?.Trim(), sessionId, StringComparison.Ordinal))
             .ToArray();
         var latestTurnId = sessionEvents
@@ -313,7 +273,8 @@ public sealed class FileAgentActivityStore(TimeProvider timeProvider) : IAgentAc
             // A quiet Codex turn may legitimately reason longer than that. Only an observed lifecycle
             // completion releases the exact task for a second App Server owner.
             IsActive: !IsTerminal(latest.Kind),
-            latest.OccurredAtUtc);
+            latest.OccurredAtUtc,
+            sessionEvents.Any(item => item.ActivePickupProtocol == 1 && item.TurnId?.Trim() == latestTurnId));
     }
 
     /// <inheritdoc />
@@ -334,20 +295,21 @@ public sealed class FileAgentActivityStore(TimeProvider timeProvider) : IAgentAc
         }
 
         var occurredAt = timeProvider.GetUtcNow();
-        var mainTaskBinding = declaration.IsSubagent || !declaration.BindToObservedMainTask
-            ? null
-            : await ResolveAsync(canonicalRoot, cancellationToken).ConfigureAwait(false);
-        var bindToObservedMainTask = mainTaskBinding?.IsActive is true;
+        var agentId = declaration.AgentId.Trim();
+        if (!declaration.IsSubagent && Guid.TryParseExact(agentId, "D", out var threadId))
+        {
+            agentId = $"session:{threadId:D}";
+        }
         var activityEvent = new ActivityEvent(
             SchemaVersion: 1,
             EventId: Guid.NewGuid().ToString("N"),
             Kind: "ScopeDeclared",
             OccurredAtUtc: occurredAt,
-            // CONSTRAINT: Codex declarations join the exact hook-observed main task, but an
-            // external declaration must not borrow a concurrent Codex task's identity.
-            SessionId: bindToObservedMainTask ? mainTaskBinding!.SessionId : null,
-            TurnId: bindToObservedMainTask ? mainTaskBinding!.TurnId : null,
-            AgentId: bindToObservedMainTask ? null : declaration.AgentId.Trim(),
+            // CONSTRAINT: a declaration names its own agent. Workspace, timestamps and recent hooks
+            // cannot supply a task identity, turn, or authority to send a reply.
+            SessionId: null,
+            TurnId: null,
+            AgentId: agentId,
             AgentType: declaration.AgentType.Trim(),
             IsSubagent: declaration.IsSubagent,
             WorkspaceRoot: canonicalRoot,
@@ -361,8 +323,7 @@ public sealed class FileAgentActivityStore(TimeProvider timeProvider) : IAgentAc
                 NormalizeDistinct(declaration.Projects),
                 NormalizeDistinct(declaration.Namespaces),
                 NormalizeDistinct(declaration.Classes),
-                NormalizeDistinct(declaration.Files)),
-            BindToObservedMainTask: declaration.BindToObservedMainTask);
+                NormalizeDistinct(declaration.Files)));
 
         var directory = GetActivityDirectory(canonicalRoot);
         Directory.CreateDirectory(directory);
@@ -397,7 +358,7 @@ public sealed class FileAgentActivityStore(TimeProvider timeProvider) : IAgentAc
         await cache.Gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            return await RefreshEventsAsync(workspaceRoot, directory, cache, cancellationToken).ConfigureAwait(false);
+            return await RefreshJournalAsync(workspaceRoot, directory, cache, cancellationToken).ConfigureAwait(false);
         }
         finally
         {
@@ -405,10 +366,11 @@ public sealed class FileAgentActivityStore(TimeProvider timeProvider) : IAgentAc
         }
     }
 
-    private static async Task<ActivityRead> RefreshEventsAsync(
+    private static async Task<ActivityRead> RefreshJournalAsync(
         string workspaceRoot, string directory, JournalCache cache, CancellationToken cancellationToken)
     {
-        // Enumerated metadata detects cross-process additions, replacement and deletion.
+        // Enumerated metadata tracks cross-process publication and deletion without
+        // reopening unchanged journal records or reusing a previous task binding.
         var retainedFiles = new DirectoryInfo(directory).EnumerateFiles("*.json", SearchOption.TopDirectoryOnly)
             .OrderByDescending(file => file.Name, StringComparer.Ordinal)
             .Take(MaxProjectedEvents)
@@ -516,20 +478,14 @@ public sealed class FileAgentActivityStore(TimeProvider timeProvider) : IAgentAc
     {
         internal SemaphoreSlim Gate { get; } = new(1, 1);
         internal Dictionary<string, CachedEvent> Events { get; } = new(StringComparer.Ordinal);
-        internal ReconciliationScan? Reconciliation { get; set; }
-        internal TelemetryScan? QuietTelemetry { get; set; }
         internal long LastUsed { get; set; }
+        internal TelemetryScan? QuietTelemetry { get; set; }
     }
-
-    private static JournalVersion GetJournalVersion(string workspaceRoot, string directory) => new(
-        Directory.GetLastWriteTimeUtc(directory),
-        Directory.GetLastWriteTimeUtc(Path.Combine(workspaceRoot, Cave.Infrastructure.Conversation.EphemeralConversationSession.MarkerDirectory)));
 
     private readonly record struct JournalVersion(DateTime JournalWrite, DateTime MarkerWrite);
 
-    private sealed record ReconciliationScan(long ScannedAt, JournalVersion Version, CodexTaskBinding? Binding);
-
-    private sealed record TelemetryScan(long ScannedAt, JournalVersion Version, DateTimeOffset ProjectedAtUtc, IReadOnlyList<AgentActivity> Agents);
+    private sealed record TelemetryScan(long ScannedAt, JournalVersion Version, DateTimeOffset ProjectedAtUtc,
+        IReadOnlyList<AgentActivity> Agents);
 
     private readonly record struct EventStamp(long Length, long LastWriteTicks, long CreationTicks)
     {
@@ -544,9 +500,8 @@ public sealed class FileAgentActivityStore(TimeProvider timeProvider) : IAgentAc
         DateTimeOffset now,
         List<string> errors)
     {
-        var declarationBindings = BuildLegacyMainDeclarationBindings(events, now);
         var orderedEvents = OrderEvents(events).ToArray();
-        var projectedAgents = ProjectAgents(orderedEvents, declarationBindings, now);
+        var projectedAgents = ProjectAgents(orderedEvents, now);
         var agentIds = projectedAgents.Select(agent => agent.AgentId).ToHashSet(StringComparer.Ordinal);
 
         var nodesByPath = BuildNodesByPath(graph);
@@ -561,13 +516,13 @@ public sealed class FileAgentActivityStore(TimeProvider timeProvider) : IAgentAc
 
         foreach (var activityEvent in orderedEvents)
         {
-            var agentId = ResolveAgentId(activityEvent, declarationBindings);
+            var agentId = ResolveAgentId(activityEvent);
             if (agentId is null || !agentIds.Contains(agentId))
             {
                 continue;
             }
 
-            var isDeclaration = activityEvent.Kind.Equals("ScopeDeclared", StringComparison.OrdinalIgnoreCase);
+            var isDeclaration = IsDeclaration(activityEvent);
             var mappedNodeIds = new HashSet<string>(StringComparer.Ordinal);
             if (isDeclaration && activityEvent.Scope is not null)
             {
@@ -644,23 +599,28 @@ public sealed class FileAgentActivityStore(TimeProvider timeProvider) : IAgentAc
         };
     }
 
-    private static AgentActivity[] ProjectAgents(
-        IEnumerable<ActivityEvent> orderedEvents, Dictionary<string, string> declarationBindings, DateTimeOffset now)
+    private static AgentActivity[] ProjectAgents(IEnumerable<ActivityEvent> orderedEvents, DateTimeOffset now)
     {
         var agents = new Dictionary<string, AgentAccumulator>(StringComparer.Ordinal);
         foreach (var activityEvent in orderedEvents)
         {
-            var agentId = ResolveAgentId(activityEvent, declarationBindings);
-            if (agentId is null) continue;
+            var agentId = ResolveAgentId(activityEvent);
+            if (agentId is null)
+            {
+                continue;
+            }
+
             if (!agents.TryGetValue(agentId, out var agent))
             {
                 agent = new AgentAccumulator(agentId, activityEvent.OccurredAtUtc);
                 agents.Add(agentId, agent);
             }
+
             agent.Apply(activityEvent);
         }
 
-        return agents.Values.Select(agent => agent.Build(now))
+        return agents.Values
+            .Select(agent => agent.Build(now))
             .OrderByDescending(agent => agent.State == AgentWorkState.Active)
             .ThenBy(agent => agent.IsSubagent)
             .ThenByDescending(agent => agent.UpdatedAtUtc)
@@ -734,72 +694,18 @@ public sealed class FileAgentActivityStore(TimeProvider timeProvider) : IAgentAc
         }
     }
 
-    private static Dictionary<string, string> BuildLegacyMainDeclarationBindings(
-        IReadOnlyList<ActivityEvent> events,
-        DateTimeOffset now)
+    private static bool IsDeclaration(ActivityEvent activityEvent) =>
+        activityEvent.Kind.Equals("ScopeDeclared", StringComparison.OrdinalIgnoreCase);
+
+    private static string? ResolveAgentId(ActivityEvent activityEvent)
     {
-        var declarations = events.Where(item =>
-                item.Kind.Equals("ScopeDeclared", StringComparison.OrdinalIgnoreCase)
-                && item.IsSubagent is not true
-                && item.BindToObservedMainTask is not false
-                && string.IsNullOrWhiteSpace(item.SessionId)
-                && !string.IsNullOrWhiteSpace(item.AgentId)
-                && now - item.OccurredAtUtc <= ActiveWindow)
-            .ToArray();
-        var bindings = new Dictionary<string, string>(StringComparer.Ordinal);
-        if (declarations.Length == 0) return bindings;
-
-        var activeObservedMainSessions = events
-            .Where(item => !item.Kind.Equals("ScopeDeclared", StringComparison.OrdinalIgnoreCase)
-                && item.IsSubagent is not true
-                && !string.IsNullOrWhiteSpace(item.SessionId))
-            .GroupBy(item => item.SessionId!.Trim(), StringComparer.Ordinal)
-            .Select(group =>
-            {
-                var ordered = OrderEvents(group).ToArray();
-                return new ObservedMainSession(
-                    $"session:{group.Key}",
-                    ordered[0].OccurredAtUtc,
-                    ordered[^1]);
-            })
-            .Where(session => !IsTerminal(session.Latest.Kind)
-                && now - session.Latest.OccurredAtUtc <= ActiveWindow)
-            .ToArray();
-        if (activeObservedMainSessions.Length == 0) return bindings;
-        foreach (var declaration in declarations)
-        {
-            // Compatibility for declarations written before AppendScopeAsync carried the hook-bound
-            // session id. The closest live main session is the only defensible owner of fresh scope
-            // evidence; older declarations remain historical agents and are never rewritten on disk.
-            var owner = activeObservedMainSessions
-                .Where(session => session.StartedAtUtc <= declaration.OccurredAtUtc)
-                .OrderBy(session => Math.Abs((session.Latest.OccurredAtUtc - declaration.OccurredAtUtc).Ticks))
-                .ThenByDescending(session => session.Latest.OccurredAtUtc)
-                .FirstOrDefault();
-            if (owner is not null)
-            {
-                bindings[declaration.EventId] = owner.AgentId;
-            }
-        }
-
-        return bindings;
-    }
-
-    private static string? ResolveAgentId(
-        ActivityEvent activityEvent,
-        Dictionary<string, string>? declarationBindings = null)
-    {
-        if (declarationBindings?.TryGetValue(activityEvent.EventId, out var boundAgentId) is true)
-        {
-            return boundAgentId;
-        }
-
         if (!string.IsNullOrWhiteSpace(activityEvent.AgentId))
         {
             return activityEvent.AgentId.Trim();
         }
 
-        return string.IsNullOrWhiteSpace(activityEvent.SessionId)
+        // Old guessed bindings omitted the caller's agent ID. Their session is unverified.
+        return IsDeclaration(activityEvent) || string.IsNullOrWhiteSpace(activityEvent.SessionId)
             ? null
             : $"session:{activityEvent.SessionId.Trim()}";
     }
@@ -945,7 +851,7 @@ public sealed class FileAgentActivityStore(TimeProvider timeProvider) : IAgentAc
         string? Summary,
         AgentWorkState? State,
         ActivityScope? Scope,
-        bool? BindToObservedMainTask = null);
+        int? ActivePickupProtocol = null);
 
     private sealed record ActivityRead(
         IReadOnlyList<ActivityEvent> Events,
@@ -957,15 +863,11 @@ public sealed class FileAgentActivityStore(TimeProvider timeProvider) : IAgentAc
         IReadOnlyList<string> Classes,
         IReadOnlyList<string> Files);
 
-    private sealed record ObservedMainSession(
-        string AgentId,
-        DateTimeOffset StartedAtUtc,
-        ActivityEvent Latest);
-
     private sealed class AgentAccumulator(string agentId, DateTimeOffset startedAt)
     {
         private ActivityEvent? _latestObserved;
         private ActivityEvent? _lastWorkObserved;
+        private AgentInstructionMarker? _latestInstruction;
         private ActivityEvent? _latestDeclared;
         private string? _parentSessionId;
         private DateTimeOffset _startedAt = startedAt;
@@ -988,9 +890,21 @@ public sealed class FileAgentActivityStore(TimeProvider timeProvider) : IAgentAc
             else
             {
                 _latestObserved = activityEvent;
+                if (activityEvent.Kind.Equals("UserPromptSubmit", StringComparison.OrdinalIgnoreCase)
+                    && activityEvent.IsSubagent is not true
+                    && !string.IsNullOrWhiteSpace(activityEvent.SessionId)
+                    && !string.IsNullOrWhiteSpace(activityEvent.TurnId))
+                {
+                    _latestInstruction = new($"{activityEvent.SessionId}:{activityEvent.TurnId}", activityEvent.OccurredAtUtc);
+                }
+                // A heartbeat reports liveness. The last captured action predates the quiet interval.
+                if (activityEvent.Kind.Equals(HookHeartbeat, StringComparison.OrdinalIgnoreCase))
+                {
+                    _lastWorkObserved = null;
+                }
                 // Terminal hooks report lifecycle, not what the agent accomplished.
                 // Keep the last actual work observation for the presentation summary.
-                if (!IsLifecycleOnly(activityEvent.Kind))
+                else if (!IsLifecycleOnly(activityEvent.Kind))
                 {
                     _lastWorkObserved = activityEvent;
                 }
@@ -999,9 +913,11 @@ public sealed class FileAgentActivityStore(TimeProvider timeProvider) : IAgentAc
 
         public AgentActivity Build(DateTimeOffset now)
         {
-            var latest = Latest(_latestObserved, _latestDeclared)!;
-            // CONSTRAINT: Lifecycle state follows the newest evidence. An older Active scope must not
-            // override a later SubagentStop, and an abandoned declaration must not pulse forever.
+            // An exact main-task declaration may describe scope but cannot keep its observed
+            // chat alive or revive a completed turn. Other agents retain declared lifecycle semantics.
+            var latest = _latestObserved is { IsSubagent: not true } && agentId.StartsWith("session:", StringComparison.Ordinal)
+                ? _latestObserved
+                : Latest(_latestObserved, _latestDeclared)!;
             var state = latest.Kind.Equals("ScopeDeclared", StringComparison.OrdinalIgnoreCase)
                 ? latest.State ?? AgentWorkState.Idle
                 : ObservedState(latest);
@@ -1013,7 +929,8 @@ public sealed class FileAgentActivityStore(TimeProvider timeProvider) : IAgentAc
 
             return new AgentActivity(
                 agentId,
-                latest.AgentType?.Trim() ?? (latest.AgentId is null ? "main" : "subagent"),
+                _latestDeclared?.AgentType?.Trim() ?? latest.AgentType?.Trim()
+                    ?? (latest.IsSubagent is true ? "subagent" : "main"),
                 latest.IsSubagent ?? latest.AgentId is not null,
                 state,
                 state == AgentWorkState.Active ? ResolvePhase(latest) : null,
@@ -1031,6 +948,7 @@ public sealed class FileAgentActivityStore(TimeProvider timeProvider) : IAgentAc
                     : _lastWorkObserved is not null ? AgentActivityEvidenceKind.Observed : null,
                 ParentAgentId = _parentSessionId is null ? null : $"session:{_parentSessionId}",
                 LastObservedActivity = ObservedSummary(_lastWorkObserved),
+                LatestInstruction = _latestInstruction,
             };
         }
 

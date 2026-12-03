@@ -1,4 +1,10 @@
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
 using Cave.Application;
+using Microsoft.AspNetCore.Http.Json;
+using Microsoft.Extensions.Options;
+using Microsoft.Net.Http.Headers;
 
 /// <summary>Maps exact-task published conversation and shared raster reads.</summary>
 internal static class AgentChatEndpoints
@@ -14,16 +20,49 @@ internal static class AgentChatEndpoints
             return await next(context);
         });
         group.MapGet("", async Task<IResult> (
-            string? workspace, string? task, WorkspaceCatalogService catalog,
-            WorkspaceAgentChatService chats, CancellationToken cancellationToken) =>
+            string? workspace, string? task, bool? compose, bool? revalidate, HttpContext context, WorkspaceCatalogService catalog,
+            WorkspaceAgentChatService chats, IConversationControl control, IOptions<JsonOptions> json,
+            CancellationToken cancellationToken) =>
         {
             if (string.IsNullOrWhiteSpace(workspace) || !ValidOpaqueId(task))
                 return TypedResults.Problem(statusCode: 400, title: "A workspace and task identifier are required.");
             var entry = await catalog.FindAsync(workspace, cancellationToken);
             if (entry is null || !Directory.Exists(entry.WorkspaceRoot))
                 return TypedResults.NotFound();
-            var result = await chats.ReadAsync(entry, task!, cancellationToken);
-            return result is not null ? TypedResults.Ok(result) : TypedResults.NotFound();
+            var result = await chats.ReadAsync(entry, task!, cancellationToken, includeComposeState: compose == true);
+            if (result is null) return TypedResults.NotFound();
+            if (result.Sharing == AgentChatSharing.Private) return TypedResults.Ok(result);
+
+            if (compose == true)
+                result = result with { Replies = await chats.ReadReplyAvailabilityAsync(entry, task!, control, cancellationToken) };
+            else if (revalidate != true)
+                return TypedResults.Ok(result);
+
+            // Validate the authorized representation, including the sharing period and any requested reply state.
+            var payload = JsonSerializer.SerializeToUtf8Bytes(result, json.Value.SerializerOptions);
+            using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+            hash.AppendData(Encoding.UTF8.GetBytes($"{entry.WorkspaceId}\n{task}"));
+            hash.AppendData(payload);
+            var validator = new EntityTagHeaderValue($"\"{Convert.ToHexString(hash.GetHashAndReset())}\"");
+            context.Response.GetTypedHeaders().ETag = validator;
+            if (context.Request.GetTypedHeaders().IfNoneMatch.Any(candidate => candidate.Equals(EntityTagHeaderValue.Any)
+                || candidate.Compare(validator, useStrongComparison: false)))
+                return TypedResults.StatusCode(StatusCodes.Status304NotModified);
+            return TypedResults.Bytes(payload, "application/json; charset=utf-8");
+        });
+        group.MapGet("/directory", async Task<IResult> (
+            string? workspace, bool? includeUpdates, WorkspaceCatalogService catalog,
+            WorkspaceAgentChatService chats, CancellationToken cancellationToken) =>
+        {
+            if (workspace is null)
+            {
+                var projects = await catalog.ReadAvailableProjectsAsync(cancellationToken);
+                return TypedResults.Ok(await chats.ListIdentitiesAsync(projects, true, cancellationToken, includeUpdates == true));
+            }
+
+            var entry = await catalog.FindAsync(workspace, cancellationToken);
+            if (entry is null || !Directory.Exists(entry.WorkspaceRoot)) return TypedResults.NotFound();
+            return TypedResults.Ok(await chats.ListIdentitiesAsync([entry], false, cancellationToken, includeUpdates == true));
         });
         group.MapGet("/artifacts", async Task<IResult> (
             string? workspace, string? task, string? artifact, WorkspaceCatalogService catalog,
@@ -47,7 +86,7 @@ internal static class AgentChatEndpoints
             if (entry is null || !Directory.Exists(entry.WorkspaceRoot)) return TypedResults.NotFound();
             try
             {
-                var receipt = await chats.QueueReplyAsync(entry, task!, request.Text, control, cancellationToken);
+                var receipt = await chats.QueueReplyAsync(entry, task!, request.Text, control, cancellationToken, request.PickupWhileWorking);
                 return receipt is null
                     ? TypedResults.NotFound()
                     : Results.Accepted(value: new { receipt.MessageId, receipt.State });
@@ -86,7 +125,10 @@ internal static class AgentChatEndpoints
                 return TypedResults.Problem(statusCode: 409, title: "CAVE could not steer this turn.",
                     detail: exception is IOException
                         ? "CAVE could not confirm whether Codex accepted the steer. Check the chat before submitting it again."
-                        : exception.Message);
+                        : exception.Message,
+                    extensions: exception is IOException or TimeoutException
+                        ? new Dictionary<string, object?> { ["deliveryUncertain"] = true }
+                        : null);
             }
         });
         return endpoints;
@@ -94,6 +136,6 @@ internal static class AgentChatEndpoints
 
     private static bool ValidOpaqueId(string? value) => value is { Length: 64 } && value.All(Uri.IsHexDigit);
 
-    private sealed record ReplyRequest(string Text);
+    private sealed record ReplyRequest(string Text, bool PickupWhileWorking = false);
     private sealed record SteerRequest(string? Text, string? MessageId);
 }

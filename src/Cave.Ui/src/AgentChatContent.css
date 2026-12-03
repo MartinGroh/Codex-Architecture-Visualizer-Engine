@@ -227,3 +227,15 @@
   visibility: hidden;
   pointer-events: none;
 }
+
+.agent-chat-question-replies {
+  display: grid;
+  gap: 12px;
+  margin: 0;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+.agent-chat-question-replies dt { font-weight: 600; }
+.agent-chat-question-replies dd { margin: 4px 0 0; }
+.agent-chat-question-replies + .long-text__actions { margin-top: 7px; }

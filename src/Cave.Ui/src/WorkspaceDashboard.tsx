@@ -18,7 +18,7 @@ import { useWorkspaceOverview } from './useWorkspaceOverview'
 import './MachineOverview.css'
 
 export function WorkspaceDashboard() {
-  const { hostName, workspaces, diagnostics, error, isLoading, refresh } = useWorkspaceOverview()
+  const { hostName, workspaces, diagnostics, error, isLoading, refresh } = useWorkspaceOverview({ collectTelemetry: true })
 
   return (
     <MachinePageFrame className="workspace-dashboard">

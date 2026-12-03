@@ -1,5 +1,21 @@
 import type { Plugin } from 'vite'
 
+const entryMarker = '<!-- cave-app-entry -->'
+
+// A parser-inserted module waits for the document to finish, even with async in WebKit.
+// Starting the same inline module here lets the UI mount while optional data is still arriving.
+const startModule = `<script>
+  (() => {
+    const bootstrap = document.currentScript;
+    const source = bootstrap.previousElementSibling;
+    const entry = document.createElement('script');
+    entry.type = 'module';
+    if (bootstrap.nonce) entry.nonce = bootstrap.nonce;
+    entry.textContent = source.textContent;
+    source.replaceWith(entry);
+  })();
+</script>`
+
 /** Produces the self-contained HTML shared by the HTTP host and embedded MCP resource. */
 export function singleHtml(): Plugin {
   return {
@@ -31,6 +47,7 @@ export function singleHtml(): Plugin {
         let html = typeof document.source === 'string'
           ? document.source
           : new TextDecoder().decode(document.source)
+        let entry: string | undefined
 
         // CONSTRAINT: the MCP host serves only this HTML resource. Splitting or leaving an
         // emitted asset external must fail the build rather than produce a browser-only UI.
@@ -42,6 +59,7 @@ export function singleHtml(): Plugin {
           let tag: RegExp
           let replacement: string
           if (item.type === 'chunk') {
+            if (entry !== undefined) this.error('CAVE requires exactly one HTML entry script.')
             // Rolldown retains self references for dynamic imports already folded into this chunk.
             const externalImports = [...item.imports, ...item.dynamicImports].filter((name) => name !== item.fileName)
             if (externalImports.length > 0) {
@@ -49,7 +67,8 @@ export function singleHtml(): Plugin {
             }
             tag = new RegExp(`<script\\b[^>]*\\bsrc=["']${reference}["'][^>]*>\\s*</script>`, 'gi')
             const code = item.code.replace(/<(\/?script|!--)/gi, '\\u003c$1')
-            replacement = `<script type="module">${code}</script>`
+            entry = `<script type="text/plain">${code}</script>\n${startModule}`
+            replacement = ''
           } else if (item.fileName.endsWith('.css')) {
             tag = new RegExp(`<link\\b[^>]*\\bhref=["']${reference}["'][^>]*>`, 'gi')
             const css = typeof item.source === 'string' ? item.source : new TextDecoder().decode(item.source)
@@ -69,7 +88,11 @@ export function singleHtml(): Plugin {
           delete bundle[item.fileName]
         }
 
-        document.source = html
+        const entryPosition = html.indexOf(entryMarker)
+        if (entry === undefined || entryPosition < 0 || entryPosition !== html.lastIndexOf(entryMarker)) {
+          this.error('CAVE requires exactly one entry script and one entry marker in its HTML.')
+        }
+        document.source = html.replace(entryMarker, () => entry)
       },
     },
   }

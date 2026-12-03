@@ -1,8 +1,8 @@
-import { useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { Activity, ArrowDown, Check, Circle, FilePenLine, LogIn, MessageSquare, Network, UserRound } from 'lucide-react'
 import { AgentChatContent } from './AgentChatContent'
 import { LongText } from './LongText'
-import { agentChatNotice, sharedAgentMessages, type AgentChatAgent, type AgentChatMessage, type AgentChatSession } from './agentChat'
+import { agentChatNotice, compareChatMessages, sharedAgentMessages, type AgentChatAgent, type AgentChatMessage, type AgentChatSession } from './agentChat'
 import { agentDisplayName, agentRoleLabel } from './agentIdentity'
 import { agentHistoryMilestones, type MachineActivityLane, type MachineActivityMilestone } from './machineActivityTimeline'
 import './AgentChatFeed.css'
@@ -18,6 +18,15 @@ interface AgentChatFeedProps {
   chat: AgentChatSession
   view?: 'combined' | 'conversation'
   reveal?: { messageId: string; read?: boolean } | null
+  observeMessageId?: string
+  onMessageVisible?: () => void
+  /** Defined only for compact Wall panes, with true for the currently visible participant. */
+  compactSelected?: boolean
+}
+
+function findMessage(list: HTMLOListElement | null, id: string) {
+  return Array.from(list?.children ?? []).find((item): item is HTMLElement =>
+    item instanceof HTMLElement && item.dataset.messageId === id)
 }
 
 /** A single scrollable history shared by the Flow inspector and every wall pane. */
@@ -27,7 +36,7 @@ export function AgentChatFeed(props: AgentChatFeedProps) {
   return <AgentChatHistory key={JSON.stringify([identity, chat.sharing, chat.periodId])} {...props} />
 }
 
-function AgentChatHistory({ agent, lane, chat, view = 'combined', reveal }: AgentChatFeedProps) {
+function AgentChatHistory({ agent, lane, chat, view = 'combined', reveal, observeMessageId, onMessageVisible, compactSelected }: AgentChatFeedProps) {
   const shared = sharedAgentMessages(chat, agent)
   const items = useMemo((): FeedItem[] => {
     const messages: FeedItem[] = shared.map((message) => ({
@@ -35,8 +44,9 @@ function AgentChatHistory({ agent, lane, chat, view = 'combined', reveal }: Agen
     }))
     const milestones = lane && view === 'combined' ? agentHistoryMilestones(lane) : []
     const events: FeedItem[] = milestones.map((event) => ({ id: 'activity:' + event.id, time: event.observedAtUtc, event }))
-    return [...messages, ...events].sort((left, right) =>
-      Date.parse(left.time) - Date.parse(right.time) || left.id.localeCompare(right.id))
+    return [...messages, ...events].sort((left, right) => 'message' in left && 'message' in right
+      ? compareChatMessages(left.message, right.message)
+      : Date.parse(left.time) - Date.parse(right.time) || left.id.localeCompare(right.id))
   }, [shared, lane, view])
   const fingerprint = JSON.stringify(items.map((item) => 'message' in item
     ? [item.id, item.time, item.message.text, item.message.kind, item.message.artifacts.map(({ id, contentType }) => [id, contentType])]
@@ -45,6 +55,9 @@ function AgentChatHistory({ agent, lane, chat, view = 'combined', reveal }: Agen
   const feed = useRef<HTMLOListElement>(null)
   const following = useRef(true)
   const lastVisibleOffset = useRef(0)
+  const layoutScrollEnd = useRef<number | null>(null)
+  const compactReadingOffset = useRef<number | null | undefined>(undefined)
+  const wasSelectedCompact = useRef(false)
   const wasHidden = useRef(false)
   const prevFingerprint = useRef<string | null>(null)
   const [updatesBelow, setUpdatesBelow] = useState(false)
@@ -56,7 +69,10 @@ function AgentChatHistory({ agent, lane, chat, view = 'combined', reveal }: Agen
   useLayoutEffect(() => {
     if (following.current) {
       const element = scroller.current
-      if (element?.clientHeight) element.scrollTop = element.scrollHeight
+      if (element?.clientHeight) {
+        layoutScrollEnd.current = element.scrollHeight - element.clientHeight
+        element.scrollTop = element.scrollHeight
+      }
     } else if (prevFingerprint.current !== null && prevFingerprint.current !== fingerprint) {
       setUpdatesBelow(true)
     }
@@ -64,9 +80,26 @@ function AgentChatHistory({ agent, lane, chat, view = 'combined', reveal }: Agen
   }, [fingerprint])
 
   useLayoutEffect(() => {
+    const element = scroller.current
+    // Wide-pane reflow can move the scroll anchor of an inactive participant. Keep the compact reading position separate.
+    const saved = compactReadingOffset.current
+    const followingIntoWide = compactSelected === undefined && wasSelectedCompact.current && saved === null
+    wasSelectedCompact.current = compactSelected === true
+    if ((!compactSelected && !followingIntoWide) || !element?.clientHeight) return
+    if (saved === undefined) {
+      compactReadingOffset.current = following.current ? null : element.scrollTop
+      return
+    }
+    following.current = saved === null
+    layoutScrollEnd.current = element.scrollHeight - element.clientHeight
+    element.scrollTop = saved ?? element.scrollHeight
+    lastVisibleOffset.current = element.scrollTop
+    if (following.current) setUpdatesBelow(false)
+  }, [compactSelected])
+
+  useLayoutEffect(() => {
     if (!reveal || !feed.current || !scroller.current) return
-    const message = Array.from(feed.current.children).find((item): item is HTMLElement =>
-      item instanceof HTMLElement && item.dataset.messageId === reveal.messageId)
+    const message = findMessage(feed.current, reveal.messageId)
     if (!message) return
     const element = scroller.current
     following.current = false
@@ -77,6 +110,26 @@ function AgentChatHistory({ agent, lane, chat, view = 'combined', reveal }: Agen
     message.focus({ preventScroll: true })
   }, [reveal])
 
+  useEffect(() => {
+    if (!observeMessageId || !onMessageVisible || typeof IntersectionObserver === 'undefined') return
+    const message = findMessage(feed.current, observeMessageId)
+    if (!message) return
+    let inViewport = false
+    let reported = false
+    const report = () => {
+      if (reported || !inViewport || document.hidden) return
+      reported = true
+      onMessageVisible()
+    }
+    const observer = new IntersectionObserver(([entry]) => {
+      inViewport = !!entry?.isIntersecting && entry.intersectionRect.height > 0 && entry.intersectionRect.width > 0
+      report()
+    }, { threshold: [0, 0.01] })
+    observer.observe(message)
+    document.addEventListener('visibilitychange', report)
+    return () => { observer.disconnect(); document.removeEventListener('visibilitychange', report) }
+  }, [observeMessageId, onMessageVisible])
+
   useLayoutEffect(() => {
     if (typeof ResizeObserver === 'undefined' || !scroller.current || !feed.current) return
     const observer = new ResizeObserver(() => {
@@ -86,6 +139,7 @@ function AgentChatHistory({ agent, lane, chat, view = 'combined', reveal }: Agen
         wasHidden.current = true
         return
       }
+      layoutScrollEnd.current = element.scrollHeight - element.clientHeight
       if (following.current) element.scrollTop = element.scrollHeight
       else if (wasHidden.current) element.scrollTop = lastVisibleOffset.current
       wasHidden.current = false
@@ -98,6 +152,7 @@ function AgentChatHistory({ agent, lane, chat, view = 'combined', reveal }: Agen
   const jumpToLatest = () => {
     if (!scroller.current) return
     following.current = true
+    if (compactSelected) compactReadingOffset.current = null
     scroller.current.scrollTop = scroller.current.scrollHeight
     scroller.current.focus({ preventScroll: true })
     setUpdatesBelow(false)
@@ -112,8 +167,15 @@ function AgentChatHistory({ agent, lane, chat, view = 'combined', reveal }: Agen
       ref={scroller}
       onScroll={({ currentTarget }) => {
         if (currentTarget.clientHeight === 0) return
+        const end = currentTarget.scrollHeight - currentTarget.clientHeight
+        // A layout-driven scroll can arrive before ResizeObserver sees the new bottom.
+        // Retain the previous follow choice until the observer has settled the viewport.
+        const tracksLayout = compactReadingOffset.current !== undefined || typeof ResizeObserver !== 'undefined'
+        if (tracksLayout && layoutScrollEnd.current !== null && layoutScrollEnd.current !== end) return
+        layoutScrollEnd.current = end
         lastVisibleOffset.current = currentTarget.scrollTop
-        following.current = currentTarget.scrollHeight - currentTarget.clientHeight - currentTarget.scrollTop <= 24
+        following.current = end - currentTarget.scrollTop <= 24
+        if (compactSelected) compactReadingOffset.current = following.current ? null : currentTarget.scrollTop
         if (view === 'conversation' || following.current) setUpdatesBelow(!following.current)
       }}
     >
@@ -121,17 +183,20 @@ function AgentChatHistory({ agent, lane, chat, view = 'combined', reveal }: Agen
       <ol className="agent-chat-feed__entries" ref={feed}>
         {items.map((item) => {
           if ('event' in item) return <AgentActivityEntry key={item.id} event={item.event} />
-          const Icon = messageIcons[item.message.kind]
-          const title = item.message.role === 'User' ? 'prompt' : item.message.kind === 'Final' ? 'final reply' : 'progress update'
+          const question = item.message.role === 'Assistant' && item.message.isQuestion === true
+          const Icon = question ? MessageSquare : messageIcons[item.message.kind]
+          const title = item.message.role === 'User' ? 'prompt' : question ? 'question'
+            : item.message.kind === 'Final' ? 'final reply' : 'progress update'
           return <li key={item.id} data-message-id={item.message.id} tabIndex={view === 'conversation' ? -1 : undefined}
             className={'agent-chat-message agent-chat-message--' + item.message.kind.toLowerCase()}>
             <header>
               {view === 'conversation' && <span className="agent-chat-message__marker"><Icon size={14} aria-hidden="true" /></span>}
-              <strong>{item.message.role === 'User' ? 'You' : item.message.kind === 'Final' ? 'Final reply' : 'Progress'}</strong>
-              <MessageTime datetime={item.time} />
+              <strong>{item.message.role === 'User' ? 'You' : question ? 'Question' : item.message.kind === 'Final' ? 'Final reply' : 'Progress'}</strong>
+              <MessageTime datetime={item.time} turnStart={item.message.nativeOrder !== undefined} />
             </header>
             <div className="agent-chat-message__content">
-              <AgentChatContent title={title} text={item.message.text} truncated={item.message.isTruncated}
+              <AgentChatContent title={title} text={item.message.text} truncated={item.message.isTruncated} isUserPrompt={item.message.role === 'User'}
+                isProgress={item.message.role === 'Assistant' && item.message.kind === 'Commentary'}
                 byline={item.message.role === 'User' ? `Task for ${author}` : author}
                 openRequest={reveal?.read && reveal.messageId === item.message.id ? reveal : undefined}
                 artifacts={item.message.artifacts} artifactUrl={chat.artifactUrl} />
@@ -159,10 +224,10 @@ export function AgentActivityEntry({ event, detailed = false, openRequest }: { e
   </li>
 }
 
-function MessageTime({ datetime }: { datetime: string }) {
+function MessageTime({ datetime, turnStart = false }: { datetime: string; turnStart?: boolean }) {
   const time = new Date(datetime)
   if (Number.isNaN(time.valueOf())) return null
-  return <time dateTime={datetime} title={time.toLocaleString()}>
+  return <time dateTime={datetime} title={turnStart ? 'Turn started · ' + time.toLocaleString() : time.toLocaleString()}>
     {time.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
   </time>
 }

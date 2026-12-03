@@ -1,11 +1,10 @@
-import { useEffect, useState, type ReactNode } from 'react'
+import { useEffect, useState, type MouseEventHandler, type ReactNode } from 'react'
 import { Moon, Settings, Sun } from 'lucide-react'
-import { readCaveInfo } from './api'
 import { CaveLogoMark } from './CaveLogoMark'
 import { HostCpu } from './HostCpu'
 import { InfoPanel } from './InfoPanel'
-import type { CaveInfoSnapshot } from './types'
 import { UsageSpotlight } from './UsageSpotlight'
+import { useCaveInfo } from './useCaveInfo'
 import {
   caveThemeOptions,
   readTheme,
@@ -20,14 +19,16 @@ import {
 interface MachinePageFrameProps {
   className: string
   children: ReactNode
+  navigation?: ReactNode
+  fullViewLink?: { href: string; onClick: MouseEventHandler<HTMLAnchorElement> }
 }
 
 /** Owns the shared machine-page brand and browser theme presentation. */
-export function MachinePageFrame({ className, children }: MachinePageFrameProps) {
+export function MachinePageFrame({ className, children, navigation, fullViewLink }: MachinePageFrameProps) {
+  const compact = fullViewLink !== undefined
   const [themePreference, setThemePreference] = useState<ThemePreference>(readThemePreference)
   const [themeState, setThemeState] = useState(() => readTheme(themePreference))
-  const [info, setInfo] = useState<CaveInfoSnapshot | null>(null)
-  const [infoError, setInfoError] = useState<string | null>(null)
+  const { info, infoError } = useCaveInfo(!compact)
   const [infoOpen, setInfoOpen] = useState(false)
   const automaticTheme = readTheme('auto')
 
@@ -37,39 +38,15 @@ export function MachinePageFrame({ className, children }: MachinePageFrameProps)
     return subscribeTheme(setThemeState, themePreference)
   }, [themePreference])
 
-  useEffect(() => {
-    const controller = new AbortController()
-    let reading = false
-    const refresh = () => {
-      if (reading || controller.signal.aborted) return
-      reading = true
-      void readCaveInfo(controller.signal)
-        .then((next) => {
-          if (!controller.signal.aborted) {
-            setInfo(next)
-            setInfoError(null)
-          }
-        })
-        .catch((reason: unknown) => {
-          if (!controller.signal.aborted) {
-            setInfoError(reason instanceof Error ? reason.message : 'Codex usage is unavailable.')
-          }
-        })
-        .finally(() => { reading = false })
-    }
-    refresh()
-    const interval = window.setInterval(refresh, 60_000)
-    return () => { controller.abort(); window.clearInterval(interval) }
-  }, [])
-
   return (
     <main className={className} data-theme={themeState.theme}>
       <header className="dashboard-topbar">
         <a className="dashboard-brand" href="/" aria-label="Open CAVE workspace overview">
           <span className="brand-glyph"><CaveLogoMark size={24} /></span>
-          <span><strong>CAVE</strong><small>Machine workspace map</small></span>
+          <span><strong>CAVE</strong>{!compact && <small>Machine workspace map</small>}</span>
         </a>
-        <div className="dashboard-topbar__actions">
+        {navigation}
+        {fullViewLink ? <a className="agent-follow-full" {...fullViewLink}>Full view</a> : <div className="dashboard-topbar__actions">
           <UsageSpotlight info={info} error={infoError} onOpen={() => setInfoOpen(true)} />
           <HostCpu />
           <a
@@ -93,10 +70,10 @@ export function MachinePageFrame({ className, children }: MachinePageFrameProps)
               ))}
             </select>
           </label>
-        </div>
+        </div>}
       </header>
       {children}
-      {infoOpen && <InfoPanel info={info} error={infoError} onClose={() => setInfoOpen(false)} />}
+      {!compact && infoOpen && <InfoPanel info={info} error={infoError} onClose={() => setInfoOpen(false)} />}
     </main>
   )
 }

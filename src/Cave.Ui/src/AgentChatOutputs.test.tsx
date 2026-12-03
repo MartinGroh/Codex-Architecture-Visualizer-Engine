@@ -1,12 +1,20 @@
 import { cleanup, fireEvent, render, screen, within } from '@testing-library/react'
 import { afterEach, expect, it, vi } from 'vitest'
 import { AgentChatOutputs } from './AgentChatOutputs'
-import { useAgentChatOutputs } from './agentChatOutputIndex'
+import { chatPromptHeading, useAgentChatOutputs } from './agentChatOutputIndex'
 import type { AgentChatMessage } from './agentChat'
 import { renderAgentChatDiagram } from './agentChatDiagram'
 
 vi.mock('./agentChatDiagram', () => ({ renderAgentChatDiagram: vi.fn(async () => null) }))
 afterEach(() => { cleanup(); vi.clearAllMocks() })
+
+it.each([
+  ['[Image #1]\n\n![Screenshot](https://example.invalid/image)\n\n## Check **chat naming**\n\nMore detail.', 'Check chat naming'],
+  ['<attachment id="file">private wrapper text</attachment> [Attachment #2] Open the **fixture**.', 'Open the fixture.'],
+  ['[Image #1]\n\n![Screenshot](https://example.invalid/image)', ''],
+])('derives a readable title from the first prose in a shared prompt', (prompt, title) => {
+  expect(chatPromptHeading(prompt)).toBe(title)
+})
 
 function message(id: string, text: string, time: string, artifacts: AgentChatMessage['artifacts'] = []): AgentChatMessage {
   return { id, text, artifacts, occurredAtUtc: time, kind: 'Final', role: 'Assistant', isTruncated: false }

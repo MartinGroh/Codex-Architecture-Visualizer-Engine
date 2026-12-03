@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Text;
 using Cave.Domain;
 using Cave.Infrastructure.Codex;
 
@@ -33,6 +34,21 @@ public sealed class CodexAppServerProcessTests : IDisposable
         Assert.True(start.RedirectStandardError);
         Assert.True(start.CreateNoWindow);
         Assert.False(start.UseShellExecute);
+    }
+
+    /// <summary>Redirected JSON input and native text output use BOM-free UTF-8 on any console.</summary>
+    [Fact]
+    public void AppServerPipesUseUtf8WithoutPreamble()
+    {
+        const string unicode = "Blåbær og søknad — I’m klar 🚀";
+        var start = CodexAppServerProcess.CreateStartInfo("codex");
+        foreach (var encoding in new[] { start.StandardInputEncoding, start.StandardOutputEncoding, start.StandardErrorEncoding })
+        {
+            Assert.NotNull(encoding);
+            Assert.Empty(encoding.GetPreamble());
+            Assert.Equal(Encoding.UTF8.GetBytes(unicode), encoding.GetBytes(unicode));
+            Assert.Equal(unicode, encoding.GetString(Encoding.UTF8.GetBytes(unicode)));
+        }
     }
 
     /// <summary>A competing standalone installation cannot replace the selected Desktop backend.</summary>

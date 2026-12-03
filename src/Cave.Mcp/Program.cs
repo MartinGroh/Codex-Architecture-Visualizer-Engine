@@ -34,13 +34,16 @@ builder.Services.AddSingleton(TimeProvider.System);
 builder.Services.AddSingleton(GitBaselineRequest.Upstream);
 builder.Services.AddSingleton<IGitDeltaProvider, NativeGitDeltaProvider>();
 builder.Services.AddSingleton<GitDeltaService>();
-builder.Services.AddSingleton<IAgentActivityStore, FileAgentActivityStore>();
+builder.Services.AddSingleton<FileAgentActivityStore>();
+builder.Services.AddSingleton<IAgentActivityStore>(services => services.GetRequiredService<FileAgentActivityStore>());
+builder.Services.AddSingleton<ICodexTaskLocator>(services => services.GetRequiredService<FileAgentActivityStore>());
 builder.Services.AddSingleton<IAgentTelemetrySource>(services => new CodexAppServerTelemetrySource(
     services.GetRequiredService<TimeProvider>(), builder.Configuration["Cave:CodexCommand"]));
 builder.Services.AddSingleton<IAgentTelemetryStore>(services => new FileAgentTelemetryStore(
     FileAgentTelemetryStore.DefaultRoot, services.GetRequiredService<TimeProvider>()));
 builder.Services.AddSingleton<AgentTelemetryService>();
 builder.Services.AddSingleton<IConversationStore, FileConversationStore>();
+builder.Services.AddSingleton<Cave.Infrastructure.Conversation.ActiveReplyPickup>();
 builder.Services.AddSingleton<ICodexGoalProvider>(services => new CodexAppServerGoalProvider(
     services.GetRequiredService<TimeProvider>(),
     builder.Configuration["Cave:CodexCommand"]));
@@ -51,6 +54,7 @@ builder.Services.AddSingleton<CaveInfoService>();
 builder.Services.AddSingleton<WorkspaceConversationService>();
 builder.Services.AddSingleton<ISemanticIndex, CodeGraphSemanticIndex>();
 builder.Services.AddSingleton<ArchitectureSnapshotService>();
+builder.Services.AddSingleton<WorkspaceToolCaptureDemand>();
 builder.Services.AddSingleton<WorkspaceGraphMonitorFactory>();
 builder.Services.AddSingleton<IWorkspaceCatalogStore>(services => new MachineWorkspaceCatalogStore(
     MachineWorkspaceCatalogStore.GetDefaultCatalogRoot(),
@@ -66,6 +70,7 @@ builder.Services
     .AddMcpServer()
     .WithStdioServerTransport()
     .WithTools<CaveTools>()
+    .WithTools<ActiveReplyTools>()
     .WithTools<SemanticWorkspaceTools>()
     .WithTools<StatisticsTools>()
     .WithResources<CaveResources>()

@@ -19,10 +19,7 @@ public interface IAgentActivityStore
         ArchitectureGraph graph,
         CancellationToken cancellationToken);
 
-    /// <summary>Reads the agent projection used by the background telemetry collector.</summary>
-    /// <param name="workspaceRoot">The absolute workspace root.</param>
-    /// <param name="cancellationToken">Signals that the read should stop.</param>
-    /// <returns>The retained agent states and identities without graph decorations.</returns>
+    /// <summary>Reads retained agent states and identities without requiring graph decorations.</summary>
     async Task<IReadOnlyList<AgentActivity>> ReadForTelemetryAsync(string workspaceRoot, CancellationToken cancellationToken) =>
         (await ReadAsync(workspaceRoot, ArchitectureGraph.Create([], []), cancellationToken).ConfigureAwait(false)).Agents;
 
@@ -59,11 +56,4 @@ public sealed record AgentScopeDeclaration(
     IReadOnlyList<string> Projects,
     IReadOnlyList<string> Namespaces,
     IReadOnlyList<string> Classes,
-    IReadOnlyList<string> Files)
-{
-    /// <summary>
-    /// Whether a main-agent declaration should join the latest hook-observed Codex task.
-    /// External agents keep their own identity rather than borrowing another task's activity.
-    /// </summary>
-    public bool BindToObservedMainTask { get; init; } = true;
-}
+    IReadOnlyList<string> Files);

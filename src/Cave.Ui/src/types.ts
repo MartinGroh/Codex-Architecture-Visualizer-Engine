@@ -133,6 +133,7 @@ export interface AgentActivity {
   publicId?: string | null
   parentAgentId?: string | null
   lastObservedActivity?: string | null
+  latestInstruction?: AgentInstructionMarker | null
   displayName?: string | null
   agentType: string
   isSubagent: boolean
@@ -215,6 +216,9 @@ export interface ConversationDelivery {
   queuedAtUtc: string
   updatedAtUtc: string
   error: string | null
+  outcomeUnconfirmed?: boolean
+  activePickup?: boolean
+  activePickupRequested?: boolean
 }
 
 export interface ConversationControl {
@@ -303,6 +307,7 @@ export interface AgentFlowLightSnapshot {
   error: string | null
   totalAgentCount: number
   agents: AgentFlowLightAgent[]
+  activeAncestryLimited?: boolean
   mainGoal: AgentFlowLightMainGoal
 }
 

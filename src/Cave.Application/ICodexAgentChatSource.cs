@@ -13,7 +13,22 @@ public interface ICodexAgentChatSource
     /// <returns>The exact root and any verified descendants, with per-thread availability.</returns>
     Task<CodexAgentChatBatch> ReadAsync(string rootThreadId, IReadOnlyCollection<string> candidateThreadIds,
         DateTimeOffset sharedSinceUtc, CancellationToken cancellationToken);
+
+    /// <summary>Finds recent native main-task identities at the specified exact working directories.</summary>
+    /// <param name="directories">Canonical machine-local roots selected by the workspace catalog.</param>
+    /// <param name="cancellationToken">Cancels the bounded listing.</param>
+    /// <returns>Identity metadata only, or null when the native listing is unavailable.</returns>
+    Task<IReadOnlyList<CodexChatIdentity>?> ListAsync(IReadOnlyList<string> directories, CancellationToken cancellationToken) =>
+        Task.FromResult<IReadOnlyList<CodexChatIdentity>?>(null);
 }
+
+/// <summary>Published metadata sufficient to open an exact chat in Codex.</summary>
+/// <param name="ThreadId">The native main thread ID.</param>
+/// <param name="WorkingDirectory">The native thread's exact working directory.</param>
+/// <param name="UpdatedAtUtc">The last update timestamp reported by Codex.</param>
+/// <param name="CanReceiveInput">Whether Codex exposes this stored main task as eligible for direct input.</param>
+public sealed record CodexChatIdentity(string ThreadId, string WorkingDirectory, DateTimeOffset UpdatedAtUtc,
+    bool CanReceiveInput = true);
 
 /// <summary>Indicates how much of the requested published history the native source could read.</summary>
 public enum CodexAgentChatStatus
@@ -53,9 +68,11 @@ public sealed record CodexAgentChatThread(string ThreadId, string? ParentThreadI
 /// <param name="Text">The bounded public message text, or empty for an image-only item.</param>
 /// <param name="IsTruncated">Whether the source omitted text beyond its size limit.</param>
 /// <param name="Images">Verified inline image bytes or explicit unavailable representations.</param>
+/// <param name="IsQuestion">Whether native evidence identifies an assistant question answered through Codex.</param>
+/// <param name="NativeOrder">The legacy source order when publication time is represented by the turn start.</param>
 public sealed record CodexAgentChatEntry(string ItemId, string TurnId, string? RootTurnId,
     ConversationRole Role, ConversationMessageKind Kind, DateTimeOffset PublishedAtUtc,
-    string Text, bool IsTruncated, IReadOnlyList<CodexAgentChatImage> Images);
+    string Text, bool IsTruncated, IReadOnlyList<CodexAgentChatImage> Images, bool IsQuestion = false, long? NativeOrder = null);
 
 /// <summary>An image representation from one published native item.</summary>
 /// <param name="ContentType">The validated raster media type, or null when unavailable.</param>

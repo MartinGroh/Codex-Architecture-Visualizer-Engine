@@ -1,6 +1,5 @@
-using System.ComponentModel;
-using System.Diagnostics;
 using System.Globalization;
+using System.Text;
 using System.Text.RegularExpressions;
 using Cave.Application;
 using Cave.Domain;
@@ -12,6 +11,8 @@ namespace Cave.Infrastructure.Git;
 /// </summary>
 public sealed partial class NativeGitDeltaProvider : IGitDeltaProvider
 {
+    private static readonly StringComparer PathComparer = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
+
     /// <inheritdoc />
     public async Task<GitDeltaResult> ReadAsync(
         string workspaceRoot,
@@ -30,25 +31,27 @@ public sealed partial class NativeGitDeltaProvider : IGitDeltaProvider
             .ConfigureAwait(false);
         var worktreeIdentity = await ReadWorktreeIdentityAsync(canonicalRoot, cancellationToken)
             .ConfigureAwait(false);
-        var statuses = ParseNameStatus(await RunGitAsync(
+        var statuses = ParseNameStatus(await NativeGitCommand.RunAsync(
             canonicalRoot,
             ["diff", "--relative", "--name-status", "-z", "--find-renames", resolvedBaseline.ResolvedSha, "--", "."],
             cancellationToken).ConfigureAwait(false));
-        var statistics = ParseNumStat(await RunGitAsync(
+        var statistics = ParseNumStat(await NativeGitCommand.RunAsync(
             canonicalRoot,
             ["diff", "--relative", "--numstat", "-z", "--find-renames", resolvedBaseline.ResolvedSha, "--", "."],
             cancellationToken).ConfigureAwait(false));
+        // Read every tracked patch in one native process, without holding the patch text in memory.
+        var hunksByPath = statistics.Values.Any(statistic => !statistic.IsBinary && (statistic.Additions > 0 || statistic.Deletions > 0))
+            ? await NativeGitCommand.RunAsync(canonicalRoot,
+                ["-c", "core.quotePath=false", "diff", "--relative", "--unified=0", "--no-ext-diff", "--no-color",
+                    "--src-prefix=a/", "--dst-prefix=b/", "--find-renames", "--submodule=short", resolvedBaseline.ResolvedSha, "--", "."],
+                ParseHunksAsync, cancellationToken).ConfigureAwait(false)
+            : new Dictionary<string, List<GitHunkDelta>>(PathComparer);
 
         var files = new List<GitFileDelta>();
         foreach (var status in statuses)
         {
             var statistic = statistics.GetValueOrDefault(status.FilePath);
-            var hunks = statistic is null || statistic.IsBinary
-                ? []
-                : ParseHunks(await RunGitAsync(
-                    canonicalRoot,
-                    ["diff", "--relative", "--unified=0", "--no-ext-diff", "--no-color", resolvedBaseline.ResolvedSha, "--", status.FilePath],
-                    cancellationToken).ConfigureAwait(false));
+            var hunks = statistic is null || statistic.IsBinary ? null : hunksByPath.GetValueOrDefault(status.FilePath);
             files.Add(new GitFileDelta(
                 status.FilePath,
                 status.PreviousPath,
@@ -56,10 +59,10 @@ public sealed partial class NativeGitDeltaProvider : IGitDeltaProvider
                 statistic?.Additions ?? 0,
                 statistic?.Deletions ?? 0,
                 statistic?.IsBinary ?? false,
-                hunks));
+                hunks ?? []));
         }
 
-        var untrackedOutput = await RunGitAsync(
+        var untrackedOutput = await NativeGitCommand.RunAsync(
             canonicalRoot,
             ["ls-files", "--others", "--exclude-standard", "-z", "--", "."],
             cancellationToken).ConfigureAwait(false);
@@ -111,11 +114,11 @@ public sealed partial class NativeGitDeltaProvider : IGitDeltaProvider
         string workspaceRoot,
         CancellationToken cancellationToken)
     {
-        var headSha = (await RunGitAsync(
+        var headSha = (await NativeGitCommand.RunAsync(
             workspaceRoot,
             ["rev-parse", "--verify", "HEAD^{commit}"],
             cancellationToken).ConfigureAwait(false)).Trim();
-        var branch = (await RunGitAsync(
+        var branch = (await NativeGitCommand.RunAsync(
             workspaceRoot,
             ["rev-parse", "--abbrev-ref", "HEAD"],
             cancellationToken).ConfigureAwait(false)).Trim();
@@ -139,91 +142,18 @@ public sealed partial class NativeGitDeltaProvider : IGitDeltaProvider
                 "The configured commit baseline requires a Git revision."),
             _ => throw new InvalidOperationException($"Unsupported Git baseline kind '{request.Kind}'."),
         };
-        var resolvedSha = (await RunGitAsync(
+        var resolvedSha = (await NativeGitCommand.RunAsync(
             workspaceRoot,
             ["rev-parse", "--verify", $"{requestedReference}^{{commit}}"],
             cancellationToken).ConfigureAwait(false)).Trim();
         var displayReference = request.Kind == GitBaselineKind.Upstream
-            ? (await RunGitAsync(
+            ? (await NativeGitCommand.RunAsync(
                 workspaceRoot,
                 ["rev-parse", "--abbrev-ref", "--symbolic-full-name", requestedReference],
                 cancellationToken).ConfigureAwait(false)).Trim()
             : requestedReference;
 
         return new GitBaseline(request.Kind, displayReference, resolvedSha);
-    }
-
-    private static async Task<string> RunGitAsync(
-        string workspaceRoot,
-        IReadOnlyList<string> arguments,
-        CancellationToken cancellationToken)
-    {
-        var startInfo = CreateStartInfo(workspaceRoot, arguments);
-
-        using var process = new Process { StartInfo = startInfo };
-        try
-        {
-            if (!process.Start())
-            {
-                throw new GitDeltaUnavailableException("The native Git process could not be started.");
-            }
-
-            // CONSTRAINT: CAVE can run over an MCP stdio transport. Native children must never inherit
-            // that input handle because a child read would compete with or indefinitely hold JSON-RPC input.
-            process.StandardInput.Close();
-        }
-        catch (Win32Exception exception)
-        {
-            throw new GitDeltaUnavailableException(
-                "The native Git executable is unavailable on this machine.",
-                exception);
-        }
-
-        var standardOutput = process.StandardOutput.ReadToEndAsync(cancellationToken);
-        var standardError = process.StandardError.ReadToEndAsync(cancellationToken);
-        try
-        {
-            await process.WaitForExitAsync(cancellationToken).ConfigureAwait(false);
-        }
-        catch (OperationCanceledException)
-        {
-            process.Kill(entireProcessTree: true);
-            throw;
-        }
-
-        var output = await standardOutput.ConfigureAwait(false);
-        var error = await standardError.ConfigureAwait(false);
-        if (process.ExitCode != 0)
-        {
-            var command = string.Join(' ', arguments.Take(2));
-            throw new GitDeltaUnavailableException(
-                $"Git {command} failed for '{workspaceRoot}': {error.Trim()}");
-        }
-
-        return output;
-    }
-
-    internal static ProcessStartInfo CreateStartInfo(
-        string workspaceRoot,
-        IReadOnlyList<string> arguments)
-    {
-        var startInfo = new ProcessStartInfo
-        {
-            FileName = "git",
-            WorkingDirectory = workspaceRoot,
-            RedirectStandardInput = true,
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-            UseShellExecute = false,
-            CreateNoWindow = true,
-        };
-        startInfo.Environment["GIT_OPTIONAL_LOCKS"] = "0";
-        foreach (var argument in arguments)
-        {
-            startInfo.ArgumentList.Add(argument);
-        }
-
-        return startInfo;
     }
 
     private static List<GitFileStatus> ParseNameStatus(string output)
@@ -265,46 +195,56 @@ public sealed partial class NativeGitDeltaProvider : IGitDeltaProvider
     private static Dictionary<string, GitFileStatistic> ParseNumStat(string output)
     {
         var tokens = SplitNullTerminated(output);
-        var statistics = new Dictionary<string, GitFileStatistic>(StringComparer.OrdinalIgnoreCase);
+        var statistics = new Dictionary<string, GitFileStatistic>(PathComparer);
         for (var index = 0; index < tokens.Length; index++)
         {
-            var parts = tokens[index].Split('\t');
-            if (parts.Length < 3)
-            {
-                continue;
-            }
+            var token = tokens[index].AsSpan();
+            var firstTab = token.IndexOf('\t');
+            if (firstTab < 0) continue;
+            var rest = token[(firstTab + 1)..];
+            var secondTab = rest.IndexOf('\t');
+            if (secondTab < 0) continue;
+            var additions = token[..firstTab];
+            var deletions = rest[..secondTab];
+            var path = rest[(secondTab + 1)..].ToString();
+            if (path.Length == 0 && index + 2 < tokens.Length) path = tokens[index += 2];
 
-            string path;
-            if (string.IsNullOrEmpty(parts[2]) && index + 2 < tokens.Length)
-            {
-                index += 2;
-                path = tokens[index];
-            }
-            else
-            {
-                path = parts[2];
-            }
-
-            var isBinary = parts[0] == "-" || parts[1] == "-";
+            var isBinary = additions.SequenceEqual("-") || deletions.SequenceEqual("-");
             statistics[NormalizePath(path)] = new GitFileStatistic(
-                isBinary ? 0 : int.Parse(parts[0], CultureInfo.InvariantCulture),
-                isBinary ? 0 : int.Parse(parts[1], CultureInfo.InvariantCulture),
+                isBinary ? 0 : int.Parse(additions, CultureInfo.InvariantCulture),
+                isBinary ? 0 : int.Parse(deletions, CultureInfo.InvariantCulture),
                 isBinary);
         }
 
         return statistics;
     }
 
-    private static List<GitHunkDelta> ParseHunks(string patch)
+    private static async Task<Dictionary<string, List<GitHunkDelta>>> ParseHunksAsync(StreamReader reader, CancellationToken cancellationToken)
     {
-        var hunks = new List<GitHunkDelta>();
-        foreach (var line in patch.Split('\n'))
+        var result = new Dictionary<string, List<GitHunkDelta>>(PathComparer);
+        var readingFileHeader = false;
+        string? oldPath = null;
+        string? newPath = null;
+        while (await reader.ReadLineAsync(cancellationToken).ConfigureAwait(false) is { } line)
         {
-            var match = HunkHeader().Match(line);
-            if (!match.Success)
+            if (line.StartsWith("diff --git ", StringComparison.Ordinal))
             {
+                oldPath = newPath = null;
+                readingFileHeader = true;
                 continue;
             }
+            if (readingFileHeader && line.StartsWith("--- ", StringComparison.Ordinal))
+                oldPath = ReadPatchPath(line.AsSpan(4), "a/");
+            else if (readingFileHeader && line.StartsWith("+++ ", StringComparison.Ordinal))
+                newPath = ReadPatchPath(line.AsSpan(4), "b/");
+            if (!line.StartsWith("@@ ", StringComparison.Ordinal)) continue;
+
+            readingFileHeader = false;
+            var path = newPath ?? oldPath;
+            if (path is null) throw new GitDeltaUnavailableException("Git returned a hunk without a tracked file header.");
+            var match = HunkHeader().Match(line);
+            if (!match.Success) continue;
+            if (!result.TryGetValue(path, out var hunks)) result[path] = hunks = [];
 
             hunks.Add(new GitHunkDelta(
                 ParseInt(match.Groups["oldStart"].Value),
@@ -313,7 +253,42 @@ public sealed partial class NativeGitDeltaProvider : IGitDeltaProvider
                 ParseCount(match.Groups["newCount"].Value)));
         }
 
-        return hunks;
+        return result;
+    }
+
+    private static string? ReadPatchPath(ReadOnlySpan<char> header, string prefix)
+    {
+        // Git appends a tab separator to a plain path containing spaces. A literal tab is C-quoted.
+        header = header.TrimEnd('\t');
+        var path = header.Length >= 2 && header[0] == '"' && header[^1] == '"'
+            ? DecodeQuotedPath(header[1..^1]) : header.ToString();
+        return path.StartsWith(prefix, StringComparison.Ordinal) ? NormalizePath(path[prefix.Length..]) : null;
+    }
+
+    private static string DecodeQuotedPath(ReadOnlySpan<char> input)
+    {
+        // core.quotePath=false leaves UTF-8 names intact. Git still escapes control characters and quotes.
+        var name = new StringBuilder(input.Length);
+        for (var index = 0; index < input.Length; index++)
+        {
+            var character = input[index];
+            if (character == '\\' && ++index < input.Length)
+            {
+                character = input[index];
+                if (character is >= '0' and <= '7' && index + 2 < input.Length)
+                {
+                    character = (char)(((character - '0') * 8 + input[index + 1] - '0') * 8 + input[index + 2] - '0');
+                    index += 2;
+                }
+                else character = character switch
+                {
+                    'a' => '\a', 'b' => '\b', 't' => '\t', 'n' => '\n',
+                    'v' => '\v', 'f' => '\f', 'r' => '\r', _ => character,
+                };
+            }
+            name.Append(character);
+        }
+        return name.ToString();
     }
 
     private static int ParseInt(string value) => int.Parse(value, CultureInfo.InvariantCulture);

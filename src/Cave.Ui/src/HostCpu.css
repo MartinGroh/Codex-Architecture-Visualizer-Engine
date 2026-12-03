@@ -36,6 +36,12 @@
 .host-cpu__metrics { display: grid; gap: 5px; margin: 10px 0; padding: 8px 0; border-block: 1px solid var(--line); }
 .host-cpu__metrics dd { margin: 0; font-weight: 650; font-variant-numeric: tabular-nums; }
 .host-cpu__panel p { margin: 8px 0 0; line-height: 1.45; }
+.machine-activity-page--chats .host-cpu__button {
+  justify-content: center;
+  width: var(--topbar-status-height);
+  padding: 0;
+}
+.machine-activity-page--chats .host-cpu__button > span { display: none; }
 @media (max-width: 680px) {
   .host-cpu__button { justify-content: center; width: 40px; padding: 0; }
   .host-cpu__button > span { display: none; }

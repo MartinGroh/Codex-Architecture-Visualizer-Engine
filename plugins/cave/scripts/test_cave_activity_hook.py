@@ -318,7 +318,8 @@ class ActivityRetentionTests(unittest.TestCase):
             self.assertEqual(before, saved.read_bytes())
             self.assertEqual([], list(inbox.glob("*.tmp")))
             catalog_record, = (local_data / "CAVE" / "workspaces").glob("*.json")
-            self.assertEqual(str(workspace), json.loads(catalog_record.read_bytes())["workspaceRoot"])
+            registered_root = Path(json.loads(catalog_record.read_bytes())["workspaceRoot"])
+            self.assertTrue(registered_root.samefile(workspace))
 
     def test_concurrent_event_writes_are_complete_atomic_and_unique(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

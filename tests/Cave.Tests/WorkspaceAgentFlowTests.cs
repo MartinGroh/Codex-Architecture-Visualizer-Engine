@@ -491,6 +491,10 @@ public sealed class WorkspaceAgentFlowTests
                 .UseSetting("Cave:WorkspaceCatalogRoot", Path.Combine(_root, "catalog"))
                 .ConfigureTestServices(services =>
                 {
+                    // The browser projection can wake collection. Keep this fixture's HTTP comparisons
+                    // independent of asynchronous Codex discovery and the machine statistics store.
+                    services.RemoveAll<AgentTelemetryService>();
+                    services.AddSingleton(TestTelemetry.Create());
                     services.RemoveAll<IAgentActivityStore>();
                     services.AddSingleton<IAgentActivityStore>(Activity);
                     services.RemoveAll<ISemanticIndex>();

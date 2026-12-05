@@ -13,7 +13,7 @@
   "dependencies": {
     "@modelcontextprotocol/ext-apps": "^2.0.4",
     "@xyflow/react": "^13.0.3",
-    "dompurify": "3.4.18",
+    "dompurify": "3.5.0",
     "elkjs": "^0.12.0",
     "lucide-react": "^1.83.0",
     "mdast-util-to-string": "4.0.0",
